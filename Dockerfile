@@ -13,15 +13,27 @@ RUN npm run build && npm prune --omit=dev
 # ---------- 运行阶段 ----------
 FROM node:22-bookworm-slim
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get -o Acquire::Retries=5 update \
-	&& apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-		chromium \
-		ca-certificates \
-		curl \
-		tini \
-		fonts-wqy-zenhei \
-	&& rm -rf /var/lib/apt/lists/* \
-	&& mkdir -p /data && chmod 700 /data
+RUN set -eux; \
+	apt-get update; \
+	apt-get install -y --no-install-recommends ca-certificates curl tini fonts-wqy-zenhei; \
+	# Chromium 的 deb 体积较大，逐包带断点续传下载后再交给 apt 校验安装，弱网环境也能完成构建
+	apt-get install -y --no-install-recommends --print-uris chromium \
+		| sed -n "s/^'\([^']*\)' \([^ ]*\) \([0-9]*\).*/\2 \1 \3/p" \
+		| while read -r file uri size; do \
+			dest="/var/cache/apt/archives/$file"; \
+			if [ -f "$dest" ] && [ "$(stat -c%s "$dest")" = "$size" ]; then continue; fi; \
+			ok=0; \
+			for attempt in 1 2 3 4 5 6 7 8; do \
+				resume=""; [ -f "$dest" ] && resume="-C -"; \
+				if curl -fsSL $resume --connect-timeout 15 --max-time 180 -o "$dest" "$uri" || true; then :; fi; \
+				if [ -f "$dest" ] && [ "$(stat -c%s "$dest")" = "$size" ]; then ok=1; break; fi; \
+				sleep 1; \
+			done; \
+			[ "$ok" = "1" ] || { echo "download failed: $file"; exit 1; }; \
+		done; \
+	apt-get install -y --no-install-recommends chromium; \
+	rm -rf /var/lib/apt/lists/*; \
+	mkdir -p /data && chmod 700 /data
 
 ENV NODE_ENV=production \
 	HOST=0.0.0.0 \

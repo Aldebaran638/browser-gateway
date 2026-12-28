@@ -91,6 +91,8 @@ docker compose logs -f --tail=100
 - 数据卷 `./data:/data` 持久化全部状态。首次启动若未设置 `GATEWAY_TOKEN`，令牌生成在 `data/token`（宿主机权限 0600）。
 - `shm_size: "1gb"` 降低 Chromium 共享内存不足导致页面崩溃的概率。
 - 健康检查：`curl -fsS http://127.0.0.1:4786/healthz`；浏览器启动中或不可用时返回 503 并自动重试。
+- 容器内进程以 root 运行（已传入 Chromium `--no-sandbox`）；宿主机挂载的 `data/` 中文件属主为 root（0600/0700）。如需以非 root 运行，请自行调整用户与卷权限。
+- 镜像构建会从 Debian 仓库安装 Chromium；Dockerfile 对大体积 deb 采用断点续传下载后再由 apt 校验安装，弱网环境也能完成构建。
 
 升级：
 
