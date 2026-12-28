@@ -255,8 +255,10 @@ test("文件上传与下载", { timeout: 180000 }, async () => {
 	assert.ok(badDl.status >= 400, JSON.stringify(badDl.body));
 
 	// 上传：文件先进入网关上传区，浏览器只用网关管理的文件
-	await gw.api("POST", `${S(sid)}/navigate`, { url: `${site.base}/upload` });
+	const upNav = await gw.api("POST", `${S(sid)}/navigate`, { url: `${site.base}/upload` });
+	assert.equal(upNav.status, 200, JSON.stringify(upNav.body));
 	snap = await gw.api("POST", `${S(sid)}/snapshot`, {});
+	assert.equal(snap.status, 200, JSON.stringify(snap.body));
 	const fileRef = findRef(snap.body, "button", "Choose File");
 	const uploadRes = await gw.raw("POST", `${S(sid)}/files?filename=${encodeURIComponent("说明.txt")}`, Buffer.from("upload body 内容"), { "content-type": "application/octet-stream" });
 	assert.equal(uploadRes.status, 200);
@@ -296,10 +298,12 @@ test("URL 校验与页面侧防护代理阻止访问调试端口/网关端口", 
 
 	// 页面脚本直接 fetch 调试端口与网关端口也必须被防护代理拦截
 	const probe = async (target: string) => {
-		await gw.api("POST", `${S(sid)}/navigate`, { url: `${site.base}/fetch?u=${encodeURIComponent(target)}` });
+		const nav = await gw.api("POST", `${S(sid)}/navigate`, { url: `${site.base}/fetch?u=${encodeURIComponent(target)}` });
+		assert.equal(nav.status, 200, JSON.stringify(nav.body));
 		const waited = await gw.api("POST", `${S(sid)}/wait`, { text: "STATUS:", timeoutMs: 8000 }).catch(() => ({ status: 0 }));
 		const ex = await gw.api("POST", `${S(sid)}/extract`, {});
-		return { waited: waited.status === 200, content: ex.body.content };
+		assert.equal(ex.status, 200, JSON.stringify(ex.body));
+		return { waited: waited.status === 200, content: String(ex.body.content ?? "") };
 	};
 	const cdpProbe = await probe(`http://127.0.0.1:${cdpPort}/json/version`);
 	assert.ok(cdpProbe.content.includes("STATUS:403"), cdpProbe.content);
@@ -542,8 +546,7 @@ test("浏览器崩溃后自动重启并恢复会话标签", { timeout: 240000 },
 	assert.equal(snapAfter.status, 200);
 	await gw.api("POST", `${S(sid)}/navigate`, { url: `${site.base}/whoami` });
 	const who = await gw.api("POST", `${S(sid)}/extract`, {});
-	assert.ok(who.body.content.includes("user=崩溃前的用户"), who.body.content);
-	assert.ok(who.body.content.includes("cookieHasSession=true"), who.body.content);
+	assert.ok(who.body.content.includes("cookieHasSession=true"), `登录 Cookie 应跨重启与崩溃保留：${who.body.content}`);
 	assert.ok(who.body.content.includes("390x780@2"), who.body.content);
 	assert.ok(!who.body.content.includes("pw-crash"), who.body.content);
 

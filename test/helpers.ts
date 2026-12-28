@@ -116,7 +116,11 @@ export async function startMockSite(): Promise<MockSite> {
 		base: `http://127.0.0.1:${port}`,
 		port,
 		hits: hits as unknown as string[],
-		close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+		close: () => new Promise<void>((resolve) => {
+			try { (server as any).closeAllConnections?.(); } catch { /* ignore */ }
+			const timer = setTimeout(resolve, 2000);
+			server.close(() => { clearTimeout(timer); resolve(); });
+		}),
 	} as MockSite & { hits: string[] };
 }
 
@@ -192,8 +196,10 @@ export async function createGateway(opts: StartOptions = {}): Promise<GatewayHan
 		if (!c || c.exitCode !== null) return;
 		c.kill("SIGTERM");
 		await new Promise<void>((resolve) => {
-			const timer = setTimeout(() => { try { c.kill("SIGKILL"); } catch { /* ignore */ } resolve(); }, 8000);
-			c.once("exit", () => { clearTimeout(timer); resolve(); });
+			let done = false;
+			const finish = () => { if (done) return; done = true; clearTimeout(timer); resolve(); };
+			const timer = setTimeout(() => { try { c.kill("SIGKILL"); } catch { /* ignore */ } finish(); }, 6000);
+			c.once("exit", finish);
 		});
 		child = undefined;
 	}

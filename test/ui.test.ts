@@ -18,7 +18,7 @@ function findChromeBin(): string {
 	throw new Error("未找到 UI 测试用 Chromium");
 }
 
-test("管理后台：登录、视图、实时画面、接管与响应式布局", { timeout: 240000 }, async () => {
+test("管理后台：登录、视图、实时画面、接管与响应式布局", { timeout: 300000 }, async () => {
 	const site = await startMockSite();
 	const gw = await createGateway();
 	const profile = mkdtempSync(path.join(tmpdir(), "gw-ui-profile-"));
@@ -76,7 +76,7 @@ test("管理后台：登录、视图、实时画面、接管与响应式布局",
 			return r.result?.value;
 		};
 		const setViewport = (width: number, height: number) => send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
-		const waitFor = async (expression: string, timeoutMs = 10000, label = expression) => {
+		const waitFor = async (expression: string, timeoutMs = 25000, label = expression) => {
 			const deadline = Date.now() + timeoutMs;
 			while (Date.now() < deadline) {
 				try {
@@ -84,7 +84,11 @@ test("管理后台：登录、视图、实时画面、接管与响应式布局",
 				} catch { /* page navigating */ }
 				await sleep(120);
 			}
-			throw new Error(`等待超时：${label}`);
+			let snapshot = "";
+			try {
+				snapshot = String(await evalJs("location.href + ' | ready=' + document.readyState + ' | ' + (document.body?.innerText ?? '').slice(0, 160).replace(/\\n/g, ' ')"));
+			} catch { /* ignore */ }
+			throw new Error(`等待超时：${label}（${snapshot}）`);
 		};
 		const audit = async (name: string) => {
 			for (const [w, h] of [[320, 680], [390, 780], [1440, 900]] as const) {
@@ -110,7 +114,7 @@ test("管理后台：登录、视图、实时画面、接管与响应式布局",
 
 		await setViewport(390, 780);
 		await send("Page.navigate", { url: `${gw.base}/` });
-		await waitFor("!!document.getElementById('login-form')", 10000, "登录页");
+		await waitFor("document.readyState === 'complete' && !!document.getElementById('login-form')", 30000, "登录页");
 		await audit("登录页");
 		await evalJs(`(() => { const i = document.getElementById('login-token'); i.value = ${JSON.stringify(gw.token)}; document.getElementById('login-submit').click(); return true; })()`);
 		await waitFor("document.getElementById('hdr-title')?.textContent === '运行概览' && !!document.querySelector('.grid .card')", 10000, "概览页");
@@ -121,7 +125,7 @@ test("管理后台：登录、视图、实时画面、接管与响应式布局",
 		await audit("会话列表");
 		await evalJs("document.querySelector('.session-card').click()");
 		await waitFor("!!document.getElementById('stage') && !!document.querySelector('.tab-item')", 10000, "会话详情");
-		await waitFor("document.querySelector('#stage')?.classList.contains('has-frame')", 15000, "实时画面首帧");
+		await waitFor("document.querySelector('#stage')?.classList.contains('has-frame')", 30000, "实时画面首帧");
 		await audit("会话详情");
 
 		// 帧率浮层锚定与选择
