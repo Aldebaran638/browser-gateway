@@ -120,6 +120,7 @@ async function main() {
 		try {
 			streams.destroyAll();
 			controller.clearAll();
+			await manager.closeAllDaemons();
 			await manager.stop();
 			await chromium.close();
 			db.close();

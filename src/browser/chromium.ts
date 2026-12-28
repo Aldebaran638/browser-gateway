@@ -354,19 +354,31 @@ export class ChromiumManager extends EventEmitter {
 	private async stopBrowser() {
 		const client = this.cdpClient;
 		this.cdpClient = undefined;
+		const child = this.child;
+		this.child = undefined;
 		if (client && !client.closed) {
 			await client.send("Browser.close", {}, undefined, 3000).catch(() => {});
-			await sleep(300);
 			client.close();
 		}
-		if (this.child) {
-			try { this.child.kill("SIGTERM"); } catch { /* ignore */ }
-			const child = this.child;
-			this.child = undefined;
-			if (!child.killed) {
-				await sleep(300);
-				try { child.kill("SIGKILL"); } catch { /* ignore */ }
-			}
+		if (child && child.exitCode === null && child.signalCode === null) {
+			await new Promise<void>((resolve) => {
+				let done = false;
+				const finish = () => {
+					if (done) return;
+					done = true;
+					clearTimeout(t1);
+					clearTimeout(t2);
+					resolve();
+				};
+				const t1 = setTimeout(() => {
+					try { child.kill("SIGTERM"); } catch { /* ignore */ }
+				}, 1500);
+				const t2 = setTimeout(() => {
+					try { child.kill("SIGKILL"); } catch { /* ignore */ }
+					finish();
+				}, 3500);
+				child.once("exit", finish);
+			});
 		}
 		this.cdpPort = 0;
 		this.version = "";

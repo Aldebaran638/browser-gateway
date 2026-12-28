@@ -75,6 +75,7 @@ export class SessionManager {
 	private readonly streamPorts = new Map<string, number>();
 	private readonly emulatedTabs = new Map<string, string>();
 	private readonly appliedViewports = new Map<string, string>();
+	private readonly activeLiveTargets = new Map<string, string>();
 	private reconciledPort = 0;
 	private recoverPromise?: Promise<void>;
 	private trimTimer?: NodeJS.Timeout;
@@ -87,13 +88,14 @@ export class SessionManager {
 		private readonly controller: ControllerRegistry,
 	) {
 		this.chromium.on("restarted", () => {
-			// Recover every session's tabs in the background; operations also await ensureRecovered().
+			// The browser is a new process: cached viewport/target state is stale.
+			this.resetAllBrowserCaches();
 			this.reconciledPort = 0;
 			this.ensureRecovered().catch(() => undefined);
 		});
 		this.chromium.on("down", () => {
+			this.resetAllBrowserCaches();
 			this.reconciledPort = 0;
-			this.streamPorts.clear();
 		});
 	}
 
@@ -262,24 +264,71 @@ export class SessionManager {
 	}
 
 	/** Ask the agent-browser daemon for its tab list; recreate missing owned tabs; bind active. */
+	private resetAllBrowserCaches() {
+		this.streamPorts.clear();
+		this.appliedViewports.clear();
+		this.emulatedTabs.clear();
+		this.activeLiveTargets.clear();
+	}
+
+	/**
+	 * Chrome throttles background tabs: animations stop and screenshots/stream frames stall.
+	 * Keep each session's active tab live so background sessions still render; throttle the previous one.
+	 */
+	private async syncKeepLive(sessionId: string, ab: AgentBrowser, activeTarget: string | undefined): Promise<void> {
+		const prev = this.activeLiveTargets.get(sessionId);
+		if (!activeTarget) {
+			this.activeLiveTargets.delete(sessionId);
+			return;
+		}
+		if (prev === activeTarget) return;
+		if (prev) {
+			await ab.run(["tab", "keep", "throttled", prev], { timeoutMs: 3000 }).catch(() => undefined);
+		}
+		const res = await ab.run(["tab", "keep", "live"], { timeoutMs: 3000 }).catch(() => undefined);
+		if (res && res.ok) this.activeLiveTargets.set(sessionId, activeTarget);
+		else if (prev) this.activeLiveTargets.delete(sessionId);
+	}
+
+	private resetDaemonCaches(sessionId: string) {
+		this.streamPorts.delete(sessionId);
+		this.appliedViewports.delete(sessionId);
+		for (const t of this.db.listTabs(sessionId)) this.emulatedTabs.delete(t.target_id);
+	}
+
+	/** Close every agent-browser session daemon (gateway shutdown). */
+	async closeAllDaemons(): Promise<void> {
+		if (!this.chromium.port) return;
+		await Promise.all(
+			this.db.listSessions().map(async (session) => {
+				const ab = this.abFor(session);
+				await ab.run(["close"], { timeoutMs: 4000 }).catch(() => undefined);
+			}),
+		);
+	}
+
 	private async reconcileLocked(sessionId: string): Promise<{ ab: AgentBrowser; tabs: TabRow[]; active: TabRow | null }> {
 		const session = this.mustSession(sessionId);
 		let ab = this.abFor(session);
+		let tabs = this.db.listTabs(sessionId);
+		if (!tabs.length) {
+			// Nothing to reconcile yet. Avoid touching the daemon: with --pin-tab an unbound daemon
+			// opens a fresh tab on first attach, which would leak an unowned page.
+			return { ab, tabs: [], active: null };
+		}
+
 		let list = await ab.run(["tab", "list"], { timeoutMs: this.cmdTimeout });
 		if (!list.ok) {
 			// Stale daemon or broken CDP connection: restart the daemon once and retry.
 			await ab.run(["close"], { timeoutMs: 5000 }).catch(() => undefined);
-			this.streamPorts.delete(sessionId);
-			this.appliedViewports.delete(sessionId);
-			for (const t of this.db.listTabs(sessionId)) this.emulatedTabs.delete(t.target_id);
-			ab = this.abFor(session);
+			this.resetDaemonCaches(sessionId);
+			ab = this.abFor(this.mustSession(sessionId));
 			list = await ab.run(["tab", "list"], { timeoutMs: this.cmdTimeout });
 			if (!list.ok) throw this.mapAbError(list.code, list.message);
 		}
-		await this.ensureSessionViewportLocked(sessionId, ab);
+
 		let live: LiveTab[] = Array.isArray(list.data?.tabs) ? (list.data.tabs as LiveTab[]) : [];
 		let liveByTarget = new Map(live.map((t) => [t.targetId, t]));
-		let tabs = this.db.listTabs(sessionId);
 		const now = Date.now();
 		let changed = false;
 
@@ -291,22 +340,45 @@ export class SessionManager {
 			}
 		}
 
+		// `--pin-tab` on a daemon without a live binding auto-opens a blank tab and makes it active.
+		// If that active tab isn't recorded in the database it's an orphan from this attach: reuse it
+		// for a missing tab, otherwise close it so it never steals focus from real session tabs.
+		const ownedGlobally = new Set(this.db.listAllTabs().map((t) => t.target_id));
+		let orphan: LiveTab | null = live.find((t) => t.active === true && !ownedGlobally.has(t.targetId)) ?? null;
+
+		const ensureViewportOnActive = async () => {
+			if (this.appliedViewports.get(sessionId) === this.viewportKey()) return;
+			await this.setViewportOn(ab);
+			this.appliedViewports.set(sessionId, this.viewportKey());
+		};
+
 		for (const tab of tabs) {
 			if (liveByTarget.has(tab.target_id)) continue;
 			const url = this.isRestorableUrl(tab.url) ? tab.url : "about:blank";
-			const created = await ab.run(["tab", "new", "about:blank"], { timeoutMs: this.cmdTimeout });
-			if (!created.ok) throw this.mapAbError(created.code, created.message);
-			const targetId = typeof created.data?.targetId === "string" ? created.data.targetId : "";
-			if (!targetId) throw upstreamError("重建标签页失败");
+			let targetId: string;
+			if (orphan) {
+				targetId = orphan.targetId;
+				orphan = null;
+			} else {
+				const created = await ab.run(["tab", "new", "about:blank"], { timeoutMs: this.cmdTimeout });
+				if (!created.ok) throw this.mapAbError(created.code, created.message);
+				targetId = typeof created.data?.targetId === "string" ? created.data.targetId : "";
+				if (!targetId) throw upstreamError("重建标签页失败");
+			}
 			await this.applyEmulationToTab(targetId);
+			await ensureViewportOnActive();
 			if (url !== "about:blank") {
 				const nav = await ab.run(["open", url], { timeoutMs: this.cmdTimeout });
 				if (!nav.ok) throw this.mapAbError(nav.code, nav.message);
 				await ab.run(["wait", "--load", "load", "--timeout", "10000"], { timeoutMs: 15000 }).catch(() => undefined);
 			}
-			const liveUrl = url;
-			this.db.updateTab(tab.id, { target_id: targetId, url: liveUrl, updated_at: now });
-			liveByTarget.set(targetId, { targetId, url: liveUrl, title: tab.title, active: false });
+			this.db.updateTab(tab.id, { target_id: targetId, url, updated_at: now });
+			liveByTarget.set(targetId, { targetId, url, title: tab.title, active: true });
+			changed = true;
+		}
+
+		if (orphan) {
+			await ab.run(["tab", "close", orphan.targetId], { timeoutMs: 5000 }).catch(() => undefined);
 			changed = true;
 		}
 
@@ -343,7 +415,24 @@ export class SessionManager {
 		} else if (freshSession.active_tab_id) {
 			this.db.updateSession(sessionId, { active_tab_id: null, updated_at: now });
 		}
+
+		// Existing owned tabs (e.g. adopted after a gateway restart) still need the device viewport.
+		if (this.appliedViewports.get(sessionId) !== this.viewportKey()) {
+			for (const tab of tabs) {
+				const sw = await ab.run(["tab", tab.target_id], { timeoutMs: this.cmdTimeout });
+				if (!sw.ok) continue;
+				await this.setViewportOn(ab);
+				await this.applyEmulationToTab(tab.target_id);
+			}
+			this.appliedViewports.set(sessionId, this.viewportKey());
+			if (active) {
+				const sw = await ab.run(["tab", active.target_id], { timeoutMs: this.cmdTimeout });
+				if (!sw.ok) throw this.mapAbError(sw.code, sw.message);
+			}
+		}
+
 		await this.syncEmulation(sessionId);
+		await this.syncKeepLive(sessionId, ab, active?.target_id);
 		return { ab, tabs: this.db.listTabs(sessionId), active };
 	}
 
@@ -372,6 +461,7 @@ export class SessionManager {
 			if (t.active !== want) this.db.updateTab(t.id, { active: want, updated_at: now });
 		}
 		this.db.updateSession(sessionId, { active_tab_id: tab.id, updated_at: now });
+		await this.syncKeepLive(sessionId, ab, tab.target_id);
 		return this.db.getTab(tab.id) ?? tab;
 	}
 
@@ -456,13 +546,17 @@ export class SessionManager {
 		return `${s.viewport.mobile ? "m" : "d"}:${s.userAgent}`;
 	}
 
+	private async setViewportOn(ab: AgentBrowser): Promise<void> {
+		const v = this.settings.viewport;
+		const res = await ab.run(["set", "viewport", String(v.width), String(v.height), String(v.dpr)], { timeoutMs: this.cmdTimeout });
+		if (!res.ok) throw this.mapAbError(res.code, res.message);
+	}
+
 	/** Apply (and remember) the agent-browser session viewport for the configured device profile. */
 	private async ensureSessionViewportLocked(sessionId: string, ab: AgentBrowser): Promise<void> {
 		const key = this.viewportKey();
 		if (this.appliedViewports.get(sessionId) === key) return;
-		const v = this.settings.viewport;
-		const res = await ab.run(["set", "viewport", String(v.width), String(v.height), String(v.dpr)], { timeoutMs: this.cmdTimeout });
-		if (!res.ok) throw this.mapAbError(res.code, res.message);
+		await this.setViewportOn(ab);
 		this.appliedViewports.set(sessionId, key);
 	}
 
@@ -660,9 +754,7 @@ export class SessionManager {
 				const fresh = this.mustSession(id);
 				const ab = this.abFor(fresh);
 				await ab.run(["close"], { timeoutMs: 5000 }).catch(() => undefined);
-				this.streamPorts.delete(id);
-				this.appliedViewports.delete(id);
-				for (const t of this.db.listTabs(id)) this.emulatedTabs.delete(t.target_id);
+				this.resetDaemonCaches(id);
 			});
 		}
 		this.record({ sessionId: id, action: "session.update", ok: true, detail: Object.keys(patch).join(",") });
@@ -687,9 +779,7 @@ export class SessionManager {
 		}
 		for (const id2 of [...this.db.listTabs(id).map((t) => t.id)]) this.db.deleteTab(id2);
 		this.db.deleteSession(id);
-		this.streamPorts.delete(id);
-		this.appliedViewports.delete(id);
-		for (const t of this.db.listTabs(id)) this.emulatedTabs.delete(t.target_id);
+		this.resetDaemonCaches(id);
 		try { rmSync(path.join(this.config.uploadsDir, id), { recursive: true, force: true }); } catch { /* ignore */ }
 		this.record({ sessionId: id, action: "session.delete", ok: true });
 		return { deleted: true };
@@ -722,17 +812,34 @@ export class SessionManager {
 		};
 	}
 
-	/** Create a new owned tab: start blank, apply mobile/desktop emulation, then navigate. */
+	/** Create a new owned tab: start blank, apply emulation/viewport, then navigate. */
 	private async createTabLocked(sessionId: string, ab: AgentBrowser, url: string): Promise<string> {
-		const res = await ab.run(["tab", "new", "about:blank"], { timeoutMs: this.cmdTimeout });
-		if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "打开标签页失败");
-		const targetId = typeof res.data?.targetId === "string" ? res.data.targetId : "";
+		let targetId = "";
+		const existingTabs = this.db.listTabs(sessionId);
+		if (!existingTabs.length) {
+			// First tab of a session: an unbound pinned daemon opens a blank tab on attach.
+			// Reuse that tab instead of creating a second one.
+			const list = await ab.run(["tab", "list"], { timeoutMs: this.cmdTimeout });
+			const live: LiveTab[] = list.ok && Array.isArray(list.data?.tabs) ? list.data.tabs : [];
+			const ownedGlobally = new Set(this.db.listAllTabs().map((t) => t.target_id));
+			const auto = live.find((t) => t.active === true && !ownedGlobally.has(t.targetId));
+			if (auto) {
+				targetId = auto.targetId;
+			} else {
+				const created = await ab.run(["tab", "new", "about:blank"], { timeoutMs: this.cmdTimeout });
+				if (!created.ok) throw new AbError(created.code ?? "browser_error", created.message ?? "打开标签页失败");
+				targetId = typeof created.data?.targetId === "string" ? created.data.targetId : "";
+			}
+		} else {
+			const created = await ab.run(["tab", "new", "about:blank"], { timeoutMs: this.cmdTimeout });
+			if (!created.ok) throw new AbError(created.code ?? "browser_error", created.message ?? "打开标签页失败");
+			targetId = typeof created.data?.targetId === "string" ? created.data.targetId : "";
+		}
 		if (!targetId) throw upstreamError("创建标签页失败");
 		const now = Date.now();
-		const tabs = this.db.listTabs(sessionId);
-		const position = tabs.reduce((m, t) => Math.max(m, t.position), -1) + 1;
+		const position = existingTabs.reduce((m, t) => Math.max(m, t.position), -1) + 1;
 		const tabId = `t_${randomBytes(5).toString("hex")}`;
-		for (const t of tabs) if (t.active) this.db.updateTab(t.id, { active: 0, updated_at: now });
+		for (const t of existingTabs) if (t.active) this.db.updateTab(t.id, { active: 0, updated_at: now });
 		this.db.insertTab({
 			id: tabId,
 			session_id: sessionId,
@@ -746,6 +853,8 @@ export class SessionManager {
 		});
 		this.db.updateSession(sessionId, { active_tab_id: tabId, updated_at: now });
 		await this.applyEmulationToTab(targetId);
+		await this.ensureSessionViewportLocked(sessionId, ab);
+		await this.syncKeepLive(sessionId, ab, targetId);
 		if (url && url !== "about:blank") {
 			const nav = await ab.run(["open", url], { timeoutMs: this.cmdTimeout });
 			if (!nav.ok) throw new AbError(nav.code ?? "browser_error", nav.message ?? "导航失败");
@@ -796,9 +905,11 @@ export class SessionManager {
 				const next = after ?? rest[rest.length - 1];
 				for (const t of rest) this.db.updateTab(t.id, { active: t.id === next.id ? 1 : 0, updated_at: now });
 				this.db.updateSession(sessionId, { active_tab_id: next.id, updated_at: now });
-				await ctx.ab.run(["tab", next.target_id], { timeoutMs: this.cmdTimeout }).catch(() => undefined);
+				const sw = await ctx.ab.run(["tab", next.target_id], { timeoutMs: this.cmdTimeout }).catch(() => undefined);
+				if (sw && sw.ok) await this.syncKeepLive(sessionId, ctx.ab, next.target_id);
 			} else {
 				this.db.updateSession(sessionId, { active_tab_id: null, updated_at: now });
+				this.activeLiveTargets.delete(sessionId);
 			}
 			await this.refreshLocked(sessionId, ctx.ab);
 			const tabs = this.db.listTabs(sessionId);

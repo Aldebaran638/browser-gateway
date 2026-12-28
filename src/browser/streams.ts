@@ -34,6 +34,9 @@ export class StreamBridge {
 	private idleTimer?: NodeJS.Timeout;
 	private readonly clients = new Map<string, Client>();
 	private closed = false;
+	private lastStatus?: Record<string, unknown>;
+	private lastUrl?: string;
+	private lastFrame?: { seq: number; raw: string };
 
 	constructor(
 		private readonly sessionId: string,
@@ -71,6 +74,13 @@ export class StreamBridge {
 			controller: this.controller.state(this.sessionId),
 			config: { maxFps: client.maxFps, quality: this.manager.streamDefaults(this.sessionId).quality },
 		});
+		// Late joiners get the latest known state immediately instead of waiting for the next page repaint.
+		if (this.lastStatus) this.send(client, this.lastStatus);
+		if (this.lastUrl) this.send(client, { type: "url", url: this.lastUrl });
+		if (this.lastFrame) {
+			if (client.pacing === "ack") client.pendingFrame = this.lastFrame;
+			else this.deliverFrame(client, this.lastFrame.seq, this.lastFrame.raw);
+		}
 		void this.ensureUpstream();
 	}
 
@@ -200,6 +210,7 @@ export class StreamBridge {
 
 	// ---------------------------------------------------------------- upstream
 
+
 	private async ensureUpstream() {
 		if (this.closed || this.clients.size === 0) return;
 		if (this.upstream && this.upstream.readyState === WebSocket.OPEN) return;
@@ -272,6 +283,7 @@ export class StreamBridge {
 		switch (msg.type) {
 			case "frame": {
 				const seq = typeof msg.seq === "number" ? msg.seq : 0;
+				this.lastFrame = { seq, raw };
 				const now = Date.now();
 				for (const client of this.clients.values()) {
 					if (client.pacing === "ack") {
@@ -291,7 +303,7 @@ export class StreamBridge {
 			}
 			case "status": {
 				const vp = this.manager.viewportInfo();
-				this.broadcast({
+				const statusMsg = {
 					type: "status",
 					connected: Boolean(msg.connected),
 					viewportWidth: vp.width,
@@ -300,12 +312,18 @@ export class StreamBridge {
 					mobile: vp.mobile,
 					screencasting: Boolean(msg.screencasting),
 					engine: typeof msg.engine === "string" ? msg.engine : "chrome",
-				});
+				};
+				this.lastStatus = statusMsg;
+				this.broadcast(statusMsg);
 				return;
 			}
 			case "url": {
 				const rawUrl = String(msg.url ?? msg.href ?? msg.frameUrl ?? "");
-				if (rawUrl) this.broadcast({ type: "url", url: sanitizeUrl(rawUrl) });
+				if (rawUrl) {
+					const safe = sanitizeUrl(rawUrl);
+					this.lastUrl = safe;
+					this.broadcast({ type: "url", url: safe });
+				}
 				return;
 			}
 			case "tabs":

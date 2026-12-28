@@ -66,7 +66,7 @@ export class Db {
 	constructor(dataDir: string) {
 		mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 		this.db = new DatabaseSync(path.join(dataDir, "gateway.sqlite"));
-		this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+		this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
 		this.migrate();
 	}
 

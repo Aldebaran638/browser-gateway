@@ -64,6 +64,7 @@ export class AgentBrowser {
 	/** Run one agent-browser command and return the structured result. */
 	async run(args: string[], opts: AbRunOptions = {}): Promise<AbResponse> {
 		const timeoutMs = opts.timeoutMs ?? 30000;
+		const startedAt = Date.now();
 		const cliArgs = [
 			"--session", this.sessionName,
 			"--cdp", String(this.cdpPort),
@@ -109,6 +110,9 @@ export class AgentBrowser {
 				resolve({ code, stdout, stderr, timedOut });
 			});
 		});
+		if (process.env.GW_TRACE) {
+			process.stderr.write(`[ab ${this.sessionName}] ${args.slice(0, 3).join(" ")} ${Date.now() - startedAt}ms code=${result.code}${result.timedOut ? " TIMEOUT" : ""}\n`);
+		}
 		if (result.timedOut) {
 			throw timeoutError(`浏览器命令超时（${timeoutMs}ms）`);
 		}

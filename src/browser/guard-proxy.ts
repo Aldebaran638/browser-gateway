@@ -110,7 +110,10 @@ export class GuardProxy {
 	}
 
 	private reject(res: http.ServerResponse, port: number) {
-		res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+		res.writeHead(403, {
+			"content-type": "text/plain; charset=utf-8",
+			"access-control-allow-origin": "*",
+		});
 		res.end(`Blocked by browser gateway guard proxy (port ${port}).`);
 	}
 
