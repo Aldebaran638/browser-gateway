@@ -1,0 +1,1331 @@
+/**
+ * Session + tab manager. This is the enforcement point for isolation:
+ *  - SQLite records every tab the gateway created and which session owns its CDP targetId.
+ *  - Every operation reconciles against the live tab list, refuses to act on foreign targets,
+ *    binds the session's agent-browser daemon (--pin-tab) to the intended owned tab, and
+ *    recreates missing tabs after a browser restart or external close.
+ *  - AI operations are refused while a human holds takeover.
+ */
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import type { Config, GatewaySettings } from "../config.ts";
+import type { Db, DownloadRow, LogRow, SessionRow, TabRow, UploadRow } from "../db.ts";
+import { GatewayError, conflict, forbidden, invalidRequest, notFound, timeoutError, upstreamError } from "../errors.ts";
+import { redactText, safeText, sanitizeUrl, scrubUrls, truncate } from "../sanitize.ts";
+import type { ChromiumManager } from "./chromium.ts";
+import type { ControllerRegistry } from "./controller.ts";
+import { AgentBrowser, AbError } from "./ab.ts";
+import { sampleResources, type ResourceSnapshot } from "./resources.ts";
+
+interface LiveTab {
+	tabId?: string;
+	targetId: string;
+	url?: string;
+	title?: string;
+	active?: boolean;
+	type?: string;
+}
+
+export interface TabView {
+	id: string;
+	url: string;
+	title: string;
+	active: boolean;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export interface SessionView {
+	id: string;
+	label: string | null;
+	createdAt: number;
+	updatedAt: number;
+	controller: { mode: "ai" | "human"; connected: boolean; acquiredAt?: number };
+	tabCount: number;
+	activeTab: TabView | null;
+	quality: number;
+	maxFps: number;
+}
+
+export interface SnapshotResult {
+	tabId: string | null;
+	url: string;
+	title: string;
+	snapshot: string;
+	refs: Record<string, unknown>;
+}
+
+interface LogInput {
+	sessionId?: string | null;
+	action: string;
+	tabId?: string | null;
+	url?: string | null;
+	ok: boolean;
+	errorCode?: string | null;
+	error?: string | null;
+	durationMs?: number | null;
+	detail?: string | null;
+}
+
+const REF_PATTERN = /^[^\n\r\0]{1,512}$/;
+
+export class SessionManager {
+	private readonly tails = new Map<string, Promise<unknown>>();
+	private readonly streamPorts = new Map<string, number>();
+	private readonly emulatedTabs = new Map<string, string>();
+	private readonly appliedViewports = new Map<string, string>();
+	private reconciledPort = 0;
+	private recoverPromise?: Promise<void>;
+	private trimTimer?: NodeJS.Timeout;
+	private logHandler?: (row: LogRow) => void;
+
+	constructor(
+		private readonly config: Config,
+		private readonly db: Db,
+		private readonly chromium: ChromiumManager,
+		private readonly controller: ControllerRegistry,
+	) {
+		this.chromium.on("restarted", () => {
+			// Recover every session's tabs in the background; operations also await ensureRecovered().
+			this.reconciledPort = 0;
+			this.ensureRecovered().catch(() => undefined);
+		});
+		this.chromium.on("down", () => {
+			this.reconciledPort = 0;
+			this.streamPorts.clear();
+		});
+	}
+
+	onLog(cb: (row: LogRow) => void) {
+		this.logHandler = cb;
+	}
+
+	async start() {
+		await this.ensureRecovered();
+		this.trimTimer = setInterval(() => {
+			try { this.db.trimLogs(this.config.settingsValue.logRetentionDays); } catch { /* ignore */ }
+		}, 6 * 3600 * 1000);
+		this.trimTimer.unref?.();
+	}
+
+	async stop() {
+		if (this.trimTimer) clearInterval(this.trimTimer);
+	}
+
+	get settings(): GatewaySettings {
+		return this.config.settingsValue;
+	}
+
+	// ---------------------------------------------------------------- utilities
+
+	private get cmdTimeout() {
+		return this.settings.commandTimeoutMs;
+	}
+
+	private queue<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+		const prev = this.tails.get(sessionId) ?? Promise.resolve();
+		const run = prev.catch(() => undefined).then(fn);
+		const tail = run.catch(() => undefined);
+		this.tails.set(sessionId, tail);
+		void tail.finally(() => {
+			if (this.tails.get(sessionId) === tail) this.tails.delete(sessionId);
+		});
+		return run;
+	}
+
+	private mustSession(id: string): SessionRow {
+		const session = this.db.getSession(id);
+		if (!session) throw notFound("会话不存在");
+		return session;
+	}
+
+	private qualityFor(session: SessionRow): number {
+		return session.quality ?? this.settings.streamQuality;
+	}
+
+	private maxFpsFor(session: SessionRow): number {
+		return session.max_fps ?? this.settings.defaultMaxFps;
+	}
+
+	private abFor(session: SessionRow): AgentBrowser {
+		const quality = this.qualityFor(session);
+		return new AgentBrowser(`gw_${session.id}`, this.chromium.port, this.config.socketDir, {
+			AGENT_BROWSER_STREAM_QUALITY: String(quality),
+		});
+	}
+
+	private record(input: LogInput) {
+		try {
+			const row: Omit<LogRow, "id"> = {
+				ts: Date.now(),
+				session_id: input.sessionId ?? null,
+				action: input.action,
+				tab_id: input.tabId ?? null,
+				url: input.url ? sanitizeUrl(input.url) : null,
+				ok: input.ok ? 1 : 0,
+				error_code: input.errorCode ? safeText(input.errorCode, 64) : null,
+				error: input.error ? safeText(input.error, 300) : null,
+				duration_ms: input.durationMs ?? null,
+				detail: input.detail ? safeText(input.detail, 300) : null,
+			};
+			const id = this.db.insertLog(row);
+			this.logHandler?.({ ...row, id });
+		} catch { /* logging must never break operations */ }
+	}
+
+	private tabView(tab: TabRow): TabView {
+		return {
+			id: tab.id,
+			url: sanitizeUrl(tab.url),
+			title: tab.title,
+			active: tab.active === 1,
+			createdAt: tab.created_at,
+			updatedAt: tab.updated_at,
+		};
+	}
+
+	private sessionView(session: SessionRow): SessionView {
+		const tabs = this.db.listTabs(session.id);
+		const active = tabs.find((t) => t.id === session.active_tab_id) ?? tabs.find((t) => t.active === 1) ?? null;
+		return {
+			id: session.id,
+			label: session.label,
+			createdAt: session.created_at,
+			updatedAt: session.updated_at,
+			controller: this.controller.state(session.id),
+			tabCount: tabs.length,
+			activeTab: active ? this.tabView(active) : null,
+			quality: this.qualityFor(session),
+			maxFps: this.maxFpsFor(session),
+		};
+	}
+
+	private normalizeError(err: unknown): GatewayError {
+		if (err instanceof GatewayError) return err;
+		if (err instanceof AbError) return this.mapAbError(err.code, err.message);
+		if (err instanceof Error) return upstreamError(safeText(err.message || "浏览器操作失败", 300));
+		return upstreamError("浏览器操作失败");
+	}
+
+	private mapAbError(code: string | undefined, message: string | undefined): GatewayError {
+		const msg = safeText(message ?? "浏览器命令失败", 300);
+		switch (code) {
+			case "tab_gone":
+				return new GatewayError("tab_gone", 410, "目标标签页已失效，请重新打开或切换标签页");
+			case "tab_locked":
+				return new GatewayError("tab_locked", 409, "目标标签页正被其他会话锁定");
+			case "file_not_found":
+				return invalidRequest("上传文件不存在或已清理");
+			case "not_file_input":
+				return invalidRequest("目标元素不是文件输入框");
+			case "timeout":
+				return timeoutError(msg);
+			case "invalid_url":
+			case "invalid_args":
+				return invalidRequest(msg);
+			default:
+				return new GatewayError("browser_error", 502, msg || "浏览器命令失败");
+		}
+	}
+
+	// ---------------------------------------------------------------- recovery
+
+	private async ensureRecovered() {
+		if (!this.chromium.running) await this.chromium.ensure();
+		const port = this.chromium.port;
+		if (this.reconciledPort === port) return;
+		this.recoverPromise ??= this.recoverAll(port).finally(() => { this.recoverPromise = undefined; });
+		await this.recoverPromise;
+	}
+
+	private async recoverAll(port: number) {
+		// Close browser pages the gateway never created (crash leftovers / restored session tabs).
+		const owned = new Set(this.db.listAllTabs().map((t) => t.target_id));
+		await this.chromium.closeOrphanTargets(owned);
+		for (const session of this.db.listSessions()) {
+			await this.queue(session.id, async () => {
+				try {
+					await this.reconcileLocked(session.id);
+				} catch (err) {
+					this.record({
+						sessionId: session.id,
+						action: "recover",
+						ok: false,
+						errorCode: this.normalizeError(err).code,
+						error: this.normalizeError(err).message,
+					});
+				}
+			});
+		}
+		if (this.chromium.port === port) this.reconciledPort = port;
+	}
+
+	/** Ask the agent-browser daemon for its tab list; recreate missing owned tabs; bind active. */
+	private async reconcileLocked(sessionId: string): Promise<{ ab: AgentBrowser; tabs: TabRow[]; active: TabRow | null }> {
+		const session = this.mustSession(sessionId);
+		let ab = this.abFor(session);
+		let list = await ab.run(["tab", "list"], { timeoutMs: this.cmdTimeout });
+		if (!list.ok) {
+			// Stale daemon or broken CDP connection: restart the daemon once and retry.
+			await ab.run(["close"], { timeoutMs: 5000 }).catch(() => undefined);
+			this.streamPorts.delete(sessionId);
+			this.appliedViewports.delete(sessionId);
+			for (const t of this.db.listTabs(sessionId)) this.emulatedTabs.delete(t.target_id);
+			ab = this.abFor(session);
+			list = await ab.run(["tab", "list"], { timeoutMs: this.cmdTimeout });
+			if (!list.ok) throw this.mapAbError(list.code, list.message);
+		}
+		await this.ensureSessionViewportLocked(sessionId, ab);
+		let live: LiveTab[] = Array.isArray(list.data?.tabs) ? (list.data.tabs as LiveTab[]) : [];
+		let liveByTarget = new Map(live.map((t) => [t.targetId, t]));
+		let tabs = this.db.listTabs(sessionId);
+		const now = Date.now();
+		let changed = false;
+
+		for (const tab of tabs) {
+			const l = liveByTarget.get(tab.target_id);
+			if (!l) continue;
+			if ((l.url ?? tab.url) !== tab.url || (l.title ?? tab.title) !== tab.title) {
+				this.db.updateTab(tab.id, { url: l.url ?? tab.url, title: l.title ?? tab.title, updated_at: now });
+			}
+		}
+
+		for (const tab of tabs) {
+			if (liveByTarget.has(tab.target_id)) continue;
+			const url = this.isRestorableUrl(tab.url) ? tab.url : "about:blank";
+			const created = await ab.run(["tab", "new", "about:blank"], { timeoutMs: this.cmdTimeout });
+			if (!created.ok) throw this.mapAbError(created.code, created.message);
+			const targetId = typeof created.data?.targetId === "string" ? created.data.targetId : "";
+			if (!targetId) throw upstreamError("重建标签页失败");
+			await this.applyEmulationToTab(targetId);
+			if (url !== "about:blank") {
+				const nav = await ab.run(["open", url], { timeoutMs: this.cmdTimeout });
+				if (!nav.ok) throw this.mapAbError(nav.code, nav.message);
+				await ab.run(["wait", "--load", "load", "--timeout", "10000"], { timeoutMs: 15000 }).catch(() => undefined);
+			}
+			const liveUrl = url;
+			this.db.updateTab(tab.id, { target_id: targetId, url: liveUrl, updated_at: now });
+			liveByTarget.set(targetId, { targetId, url: liveUrl, title: tab.title, active: false });
+			changed = true;
+		}
+
+		tabs = this.db.listTabs(sessionId);
+		if (changed) {
+			const relist = await ab.run(["tab", "list"], { timeoutMs: this.cmdTimeout });
+			if (!relist.ok) throw this.mapAbError(relist.code, relist.message);
+			live = Array.isArray(relist.data?.tabs) ? (relist.data.tabs as LiveTab[]) : [];
+			liveByTarget = new Map(live.map((t) => [t.targetId, t]));
+		}
+
+		const freshSession = this.mustSession(sessionId);
+		let active = tabs.find((t) => t.id === freshSession.active_tab_id) ?? tabs.find((t) => t.active === 1) ?? tabs[0] ?? null;
+		if (active) {
+			if (freshSession.active_tab_id !== active.id) {
+				this.db.updateSession(sessionId, { active_tab_id: active.id, updated_at: now });
+			}
+			for (const t of tabs) {
+				const want = t.id === active.id ? 1 : 0;
+				if (t.active !== want) this.db.updateTab(t.id, { active: want, updated_at: now });
+			}
+			const ownedTargets = new Set(tabs.map((t) => t.target_id));
+			const liveActive = live.find((t) => t.active)?.targetId;
+			const boundCorrectly = Boolean(liveActive && ownedTargets.has(liveActive) && liveActive === active.target_id);
+			if (!boundCorrectly) {
+				// Fail closed: never let the daemon keep acting on a tab this session doesn't own.
+				if (!liveByTarget.has(active.target_id)) {
+					throw new GatewayError("tab_gone", 410, "目标标签页已失效，请重试");
+				}
+				const sw = await ab.run(["tab", active.target_id], { timeoutMs: this.cmdTimeout });
+				if (!sw.ok) throw this.mapAbError(sw.code, sw.message);
+			}
+			active = this.db.getTab(active.id) ?? active;
+		} else if (freshSession.active_tab_id) {
+			this.db.updateSession(sessionId, { active_tab_id: null, updated_at: now });
+		}
+		await this.syncEmulation(sessionId);
+		return { ab, tabs: this.db.listTabs(sessionId), active };
+	}
+
+	/** Best-effort metadata refresh without recreating anything (used after actions). */
+	private async refreshLocked(sessionId: string, ab: AgentBrowser) {
+		const res = await ab.run(["tab", "list"], { timeoutMs: 8000 });
+		if (!res.ok) return;
+		const live: LiveTab[] = Array.isArray(res.data?.tabs) ? res.data.tabs : [];
+		const liveByTarget = new Map(live.map((t) => [t.targetId, t]));
+		const now = Date.now();
+		for (const tab of this.db.listTabs(sessionId)) {
+			const l = liveByTarget.get(tab.target_id);
+			if (!l) continue;
+			if ((l.url ?? tab.url) !== tab.url || (l.title ?? tab.title) !== tab.title) {
+				this.db.updateTab(tab.id, { url: l.url ?? tab.url, title: l.title ?? tab.title, updated_at: now });
+			}
+		}
+	}
+
+	private async bindTabLocked(sessionId: string, ab: AgentBrowser, tab: TabRow): Promise<TabRow> {
+		const res = await ab.run(["tab", tab.target_id], { timeoutMs: this.cmdTimeout });
+		if (!res.ok) throw this.mapAbError(res.code, res.message);
+		const now = Date.now();
+		for (const t of this.db.listTabs(sessionId)) {
+			const want = t.id === tab.id ? 1 : 0;
+			if (t.active !== want) this.db.updateTab(t.id, { active: want, updated_at: now });
+		}
+		this.db.updateSession(sessionId, { active_tab_id: tab.id, updated_at: now });
+		return this.db.getTab(tab.id) ?? tab;
+	}
+
+	private mustOwnTab(sessionId: string, tabId: string): TabRow {
+		const tab = this.db.getTab(tabId);
+		if (!tab || tab.session_id !== sessionId) throw notFound("标签页不存在或不属于该会话");
+		return tab;
+	}
+
+	private async ensureBoundLocked(
+		sessionId: string,
+		ab: AgentBrowser,
+		active: TabRow | null,
+		requestedTabId?: string,
+	): Promise<{ ab: AgentBrowser; active: TabRow | null }> {
+		if (!requestedTabId) return { ab, active };
+		const tab = this.mustOwnTab(sessionId, requestedTabId);
+		if (active?.id === tab.id) return { ab, active };
+		try {
+			const bound = await this.bindTabLocked(sessionId, ab, tab);
+			return { ab, active: bound };
+		} catch (err) {
+			const gerr = this.normalizeError(err);
+			if (gerr.code !== "tab_gone") throw gerr;
+			const ctx = await this.reconcileLocked(sessionId);
+			const refreshed = this.mustOwnTab(sessionId, requestedTabId);
+			const bound = await this.bindTabLocked(sessionId, ctx.ab, refreshed);
+			return { ab: ctx.ab, active: bound };
+		}
+	}
+
+	// ---------------------------------------------------------------- URL + input validation
+
+	/** Normalize and validate a navigation URL. Only http/https/about:blank, never internal endpoints. */
+	validateUrl(input: unknown): string {
+		let raw = typeof input === "string" ? input.trim() : "";
+		if (!raw) throw invalidRequest("网址不能为空");
+		if (raw.length > 4096) throw invalidRequest("网址过长");
+		if (raw === "about:blank") return raw;
+		if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) raw = `https://${raw}`;
+		let u: URL;
+		try {
+			u = new URL(raw);
+		} catch {
+			throw invalidRequest("网址格式无效");
+		}
+		if (u.protocol !== "http:" && u.protocol !== "https:") {
+			throw forbidden("forbidden_url", "只允许访问 http/https 网址");
+		}
+		if (u.username || u.password) throw forbidden("forbidden_url", "网址中不允许携带用户名或密码");
+		const port = Number(u.port || (u.protocol === "https:" ? 443 : 80));
+		const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+		const blockedPorts = new Set<number>([this.config.port]);
+		if (this.chromium.port) blockedPorts.add(this.chromium.port);
+		const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "0.0.0.0";
+		if (loopback && blockedPorts.has(port)) throw forbidden("forbidden_url", "禁止访问网关或浏览器内部端口");
+		if (["169.254.169.254", "metadata.google.internal", "metadata.goog", "100.100.100.200", "fd00:ec2::254"].includes(host)) {
+			throw forbidden("forbidden_url", "禁止访问元数据地址");
+		}
+		return u.toString();
+	}
+
+	private isRestorableUrl(url: string): boolean {
+		if (url === "about:blank") return true;
+		try {
+			this.validateUrl(url);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	// ---------------------------------------------------------------- emulation
+
+	private viewportKey(): string {
+		const v = this.settings.viewport;
+		return `${v.width}x${v.height}x${v.dpr}`;
+	}
+
+	private pageEmulationKey(): string {
+		const s = this.settings;
+		return `${s.viewport.mobile ? "m" : "d"}:${s.userAgent}`;
+	}
+
+	/** Apply (and remember) the agent-browser session viewport for the configured device profile. */
+	private async ensureSessionViewportLocked(sessionId: string, ab: AgentBrowser): Promise<void> {
+		const key = this.viewportKey();
+		if (this.appliedViewports.get(sessionId) === key) return;
+		const v = this.settings.viewport;
+		const res = await ab.run(["set", "viewport", String(v.width), String(v.height), String(v.dpr)], { timeoutMs: this.cmdTimeout });
+		if (!res.ok) throw this.mapAbError(res.code, res.message);
+		this.appliedViewports.set(sessionId, key);
+	}
+
+	private async applyEmulationToTab(targetId: string): Promise<void> {
+		const key = this.pageEmulationKey();
+		if (this.emulatedTabs.get(targetId) === key) return;
+		const s = this.settings;
+		const ok = await this.chromium.applyPageEmulation(targetId, { mobile: s.viewport.mobile, userAgent: s.userAgent });
+		if (ok) this.emulatedTabs.set(targetId, key);
+	}
+
+	private async syncEmulation(sessionId: string): Promise<void> {
+		for (const tab of this.db.listTabs(sessionId)) {
+			await this.applyEmulationToTab(tab.target_id);
+		}
+	}
+
+	/** Re-apply the configured viewport/UA to every session and tab (after a config change). */
+	async applyEmulationToAllTabs(): Promise<void> {
+		if (!this.chromium.running) return;
+		this.emulatedTabs.clear();
+		this.appliedViewports.clear();
+		for (const session of this.db.listSessions()) {
+			await this.queue(session.id, async () => {
+				const fresh = this.mustSession(session.id);
+				const ab = this.abFor(fresh);
+				const tabs = this.db.listTabs(session.id);
+				const activeId = fresh.active_tab_id;
+				for (const tab of tabs) {
+					const sw = await ab.run(["tab", tab.target_id], { timeoutMs: this.cmdTimeout });
+					if (!sw.ok) continue;
+					this.appliedViewports.delete(session.id);
+					await this.ensureSessionViewportLocked(session.id, ab).catch(() => undefined);
+					await this.applyEmulationToTab(tab.target_id);
+				}
+				if (!tabs.length) {
+					this.appliedViewports.delete(session.id);
+					await this.ensureSessionViewportLocked(session.id, ab).catch(() => undefined);
+				} else if (activeId) {
+					const active = this.db.getTab(activeId);
+					if (active) await ab.run(["tab", active.target_id], { timeoutMs: this.cmdTimeout }).catch(() => undefined);
+				}
+			});
+		}
+	}
+
+	private validateRef(ref: unknown): string {
+		if (typeof ref !== "string" || !ref.trim()) throw invalidRequest("缺少元素引用");
+		const value = ref.trim();
+		if (value.length > 512 || !REF_PATTERN.test(value)) throw invalidRequest("元素引用格式无效");
+		if (value.startsWith("-")) throw invalidRequest("元素引用不能以 - 开头");
+		return value;
+	}
+
+	private validateText(text: unknown, max = 4096): string {
+		if (typeof text !== "string") throw invalidRequest("缺少文本内容");
+		if (text.length > max) throw invalidRequest(`文本过长（最多 ${max} 字符）`);
+		return text;
+	}
+
+	private validateKey(key: unknown): string {
+		if (typeof key !== "string" || !key.length || key.length > 64) throw invalidRequest("按键无效");
+		if (!/^(?:(?:Control|Shift|Alt|Meta)\+)*([A-Za-z0-9]|Enter|Return|Tab|Escape|Esc|Backspace|Delete|Insert|Home|End|PageUp|PageDown|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Space|F1|F2|F3|F4|F5|F6|F7|F8|F9|F10|F11|F12)$/.test(key)) {
+			throw invalidRequest("按键仅支持常见按键或带 Control/Shift/Alt/Meta 的组合键");
+		}
+		return key;
+	}
+
+	// ---------------------------------------------------------------- AI operation wrapper
+
+	private async aiOperation<T>(
+		sessionId: string,
+		action: string,
+		meta: { tabId?: string; url?: string; detail?: string },
+		fn: (ctx: { ab: AgentBrowser; active: TabRow | null }) => Promise<T>,
+	): Promise<T> {
+		this.mustSession(sessionId);
+		this.controller.assertAi(sessionId);
+		await this.ensureRecovered();
+		return this.queue(sessionId, async () => {
+			const started = Date.now();
+			let tabId: string | null = meta.tabId ?? null;
+			let url: string | null = meta.url ? sanitizeUrl(meta.url) : null;
+			try {
+				this.controller.assertAi(sessionId);
+				const baseCtx = await this.reconcileLocked(sessionId);
+				const ctx = await this.ensureBoundLocked(sessionId, baseCtx.ab, baseCtx.active, meta.tabId);
+				let result: T;
+				try {
+					result = await fn({ ab: ctx.ab, active: ctx.active });
+				} catch (err) {
+					if (err instanceof AbError && err.code === "tab_gone") {
+						const retryCtx = await this.reconcileLocked(sessionId);
+						const bound = await this.ensureBoundLocked(sessionId, retryCtx.ab, retryCtx.active, meta.tabId);
+						result = await fn({ ab: bound.ab, active: bound.active });
+					} else {
+						throw err;
+					}
+				}
+				const finalTab = this.db.getTab(this.mustSession(sessionId).active_tab_id ?? "") ?? null;
+				tabId = meta.tabId ?? finalTab?.id ?? tabId;
+				url = meta.url ? sanitizeUrl(meta.url) : finalTab ? sanitizeUrl(finalTab.url) : url;
+				this.record({ sessionId, action, tabId, url, ok: true, durationMs: Date.now() - started, detail: meta.detail });
+				return result;
+			} catch (err) {
+				const gerr = this.normalizeError(err);
+				this.record({
+					sessionId,
+					action,
+					tabId,
+					url,
+					ok: false,
+					errorCode: gerr.code,
+					error: gerr.message,
+					durationMs: Date.now() - started,
+					detail: meta.detail,
+				});
+				throw gerr;
+			}
+		});
+	}
+
+	private requireActive(sessionId: string, active: TabRow | null): TabRow {
+		if (!active) throw new GatewayError("no_tabs", 404, "会话当前没有打开的标签页，请先打开网址或新建标签页");
+		void sessionId;
+		return this.db.getTab(active.id) ?? active;
+	}
+
+	private pageInfo(sessionId: string, tab: TabRow) {
+		const fresh = this.db.getTab(tab.id) ?? tab;
+		return {
+			tabId: fresh.id,
+			url: sanitizeUrl(fresh.url),
+			title: fresh.title,
+			tabs: this.db.listTabs(sessionId).map((t) => this.tabView(t)),
+		};
+	}
+
+	// ---------------------------------------------------------------- sessions
+
+	createSession(input: { label?: unknown } = {}): SessionView {
+		const id = `s_${randomBytes(5).toString("hex")}`;
+		const labelRaw = typeof input.label === "string" ? input.label.replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 80) : "";
+		const now = Date.now();
+		this.db.createSession({
+			id,
+			label: labelRaw || null,
+			created_at: now,
+			updated_at: now,
+			quality: null,
+			max_fps: null,
+			active_tab_id: null,
+		});
+		this.record({ sessionId: id, action: "session.create", ok: true });
+		return this.sessionView(this.mustSession(id));
+	}
+
+	listSessions(): SessionView[] {
+		return this.db.listSessions().map((s) => this.sessionView(s));
+	}
+
+	getSessionView(id: string): SessionView {
+		return this.sessionView(this.mustSession(id));
+	}
+
+	async updateSession(id: string, patch: { label?: unknown; quality?: unknown; maxFps?: unknown }): Promise<SessionView> {
+		const session = this.mustSession(id);
+		const update: { label?: string | null; quality?: number | null; max_fps?: number | null; updated_at: number } = { updated_at: Date.now() };
+		if ("label" in patch) {
+			update.label = typeof patch.label === "string" ? patch.label.replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 80) || null : null;
+		}
+		let qualityChanged = false;
+		if ("quality" in patch) {
+			if (patch.quality === null || patch.quality === "") {
+				update.quality = null;
+			} else {
+				const q = Number(patch.quality);
+				if (!Number.isFinite(q) || q < 20 || q > 95) throw invalidRequest("画质需在 20–95 之间");
+				update.quality = Math.round(q);
+			}
+			qualityChanged = (update.quality ?? this.settings.streamQuality) !== this.qualityFor(session);
+		}
+		if ("maxFps" in patch) {
+			if (patch.maxFps === null || patch.maxFps === "") {
+				update.max_fps = null;
+			} else {
+				const f = Number(patch.maxFps);
+				if (!Number.isFinite(f) || f < 1 || f > 30) throw invalidRequest("帧率上限需在 1–30 之间");
+				update.max_fps = Math.round(f);
+			}
+		}
+		this.db.updateSession(id, update);
+		if (qualityChanged) {
+			await this.queue(id, async () => {
+				const fresh = this.mustSession(id);
+				const ab = this.abFor(fresh);
+				await ab.run(["close"], { timeoutMs: 5000 }).catch(() => undefined);
+				this.streamPorts.delete(id);
+				this.appliedViewports.delete(id);
+				for (const t of this.db.listTabs(id)) this.emulatedTabs.delete(t.target_id);
+			});
+		}
+		this.record({ sessionId: id, action: "session.update", ok: true, detail: Object.keys(patch).join(",") });
+		return this.sessionView(this.mustSession(id));
+	}
+
+	async deleteSession(id: string): Promise<{ deleted: true }> {
+		const session = this.mustSession(id);
+		this.controller.forceRelease(id);
+		try {
+			await this.ensureRecovered();
+			await this.queue(id, async () => {
+				const ab = this.abFor(session);
+				for (const tab of this.db.listTabs(id)) {
+					await ab.run(["tab", "close", tab.target_id], { timeoutMs: 5000 }).catch(() => undefined);
+				}
+				await ab.run(["close"], { timeoutMs: 5000 }).catch(() => undefined);
+			});
+		} catch { /* browser may be down; DB cleanup still proceeds */ }
+		for (const d of this.db.listDownloads(id)) {
+			try { rmSync(d.path, { force: true }); } catch { /* ignore */ }
+		}
+		for (const id2 of [...this.db.listTabs(id).map((t) => t.id)]) this.db.deleteTab(id2);
+		this.db.deleteSession(id);
+		this.streamPorts.delete(id);
+		this.appliedViewports.delete(id);
+		for (const t of this.db.listTabs(id)) this.emulatedTabs.delete(t.target_id);
+		try { rmSync(path.join(this.config.uploadsDir, id), { recursive: true, force: true }); } catch { /* ignore */ }
+		this.record({ sessionId: id, action: "session.delete", ok: true });
+		return { deleted: true };
+	}
+
+	// ---------------------------------------------------------------- tabs
+
+	async listTabs(sessionId: string): Promise<TabView[]> {
+		this.mustSession(sessionId);
+		await this.ensureRecovered();
+		return this.queue(sessionId, async () => {
+			try {
+				await this.reconcileLocked(sessionId);
+			} catch { /* fall back to DB state */ }
+			return this.db.listTabs(sessionId).map((t) => this.tabView(t));
+		});
+	}
+
+	async getSessionDetail(sessionId: string) {
+		const session = this.mustSession(sessionId);
+		await this.ensureRecovered();
+		await this.queue(sessionId, async () => {
+			try { await this.reconcileLocked(sessionId); } catch { /* ignore */ }
+		});
+		const view = this.sessionView(this.mustSession(sessionId));
+		return {
+			...view,
+			tabs: this.db.listTabs(sessionId).map((t) => this.tabView(t)),
+			downloads: this.db.listDownloads(sessionId).map((d) => this.downloadView(d)),
+		};
+	}
+
+	/** Create a new owned tab: start blank, apply mobile/desktop emulation, then navigate. */
+	private async createTabLocked(sessionId: string, ab: AgentBrowser, url: string): Promise<string> {
+		const res = await ab.run(["tab", "new", "about:blank"], { timeoutMs: this.cmdTimeout });
+		if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "打开标签页失败");
+		const targetId = typeof res.data?.targetId === "string" ? res.data.targetId : "";
+		if (!targetId) throw upstreamError("创建标签页失败");
+		const now = Date.now();
+		const tabs = this.db.listTabs(sessionId);
+		const position = tabs.reduce((m, t) => Math.max(m, t.position), -1) + 1;
+		const tabId = `t_${randomBytes(5).toString("hex")}`;
+		for (const t of tabs) if (t.active) this.db.updateTab(t.id, { active: 0, updated_at: now });
+		this.db.insertTab({
+			id: tabId,
+			session_id: sessionId,
+			target_id: targetId,
+			url: "about:blank",
+			title: "",
+			position,
+			active: 1,
+			created_at: now,
+			updated_at: now,
+		});
+		this.db.updateSession(sessionId, { active_tab_id: tabId, updated_at: now });
+		await this.applyEmulationToTab(targetId);
+		if (url && url !== "about:blank") {
+			const nav = await ab.run(["open", url], { timeoutMs: this.cmdTimeout });
+			if (!nav.ok) throw new AbError(nav.code ?? "browser_error", nav.message ?? "导航失败");
+			await ab.run(["wait", "--load", "load", "--timeout", "10000"], { timeoutMs: 15000 }).catch(() => undefined);
+		}
+		await this.refreshLocked(sessionId, ab);
+		return tabId;
+	}
+
+	async openTab(sessionId: string, url: string): Promise<TabView & { tabs: TabView[] }> {
+		const target = this.validateUrl(url);
+		return this.aiOperation(sessionId, "tab.new", { url: target }, async (ctx) => {
+			const tabId = await this.createTabLocked(sessionId, ctx.ab, target);
+			await this.refreshLocked(sessionId, ctx.ab);
+			return { ...this.tabView(this.db.getTab(tabId)!), tabs: this.db.listTabs(sessionId).map((t) => this.tabView(t)) };
+		});
+	}
+
+	async navigate(sessionId: string, url: string, tabId?: string): Promise<{ tabId: string; url: string; title: string; tabs: TabView[] }> {
+		const target = this.validateUrl(url);
+		return this.aiOperation(sessionId, "navigate", { tabId, url: target }, async (ctx) => {
+			if (!ctx.active) {
+				const newTabId = await this.createTabLocked(sessionId, ctx.ab, target);
+				ctx.active = this.db.getTab(newTabId)!;
+			} else {
+				await this.applyEmulationToTab(ctx.active.target_id);
+				const res = await ctx.ab.run(["open", target], { timeoutMs: this.cmdTimeout });
+				if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "导航失败");
+				await ctx.ab.run(["wait", "--load", "load", "--timeout", "10000"], { timeoutMs: 15000 }).catch(() => undefined);
+				await this.refreshLocked(sessionId, ctx.ab);
+			}
+			const fresh = ctx.active ? this.db.getTab(ctx.active.id) ?? ctx.active : this.db.listTabs(sessionId)[0];
+			return this.pageInfo(sessionId, fresh);
+		});
+	}
+
+	async closeTab(sessionId: string, tabId: string): Promise<{ tabs: TabView[]; activeTab: TabView | null }> {
+		this.mustOwnTab(sessionId, tabId);
+		return this.aiOperation(sessionId, "tab.close", { tabId }, async (ctx) => {
+			const tab = this.mustOwnTab(sessionId, tabId);
+			const res = await ctx.ab.run(["tab", "close", tab.target_id], { timeoutMs: this.cmdTimeout });
+			if (!res.ok && res.code !== "tab_gone") throw new AbError(res.code ?? "browser_error", res.message ?? "关闭标签页失败");
+			this.db.deleteTab(tab.id);
+			const rest = this.db.listTabs(sessionId);
+			const now = Date.now();
+			if (rest.length) {
+				const after = rest.find((t) => t.position > tab.position);
+				const next = after ?? rest[rest.length - 1];
+				for (const t of rest) this.db.updateTab(t.id, { active: t.id === next.id ? 1 : 0, updated_at: now });
+				this.db.updateSession(sessionId, { active_tab_id: next.id, updated_at: now });
+				await ctx.ab.run(["tab", next.target_id], { timeoutMs: this.cmdTimeout }).catch(() => undefined);
+			} else {
+				this.db.updateSession(sessionId, { active_tab_id: null, updated_at: now });
+			}
+			await this.refreshLocked(sessionId, ctx.ab);
+			const tabs = this.db.listTabs(sessionId);
+			const active = tabs.find((t) => t.id === this.mustSession(sessionId).active_tab_id) ?? tabs[0] ?? null;
+			return { tabs: tabs.map((t) => this.tabView(t)), activeTab: active ? this.tabView(active) : null };
+		});
+	}
+
+	async activateTab(sessionId: string, tabId: string): Promise<{ activeTab: TabView; tabs: TabView[] }> {
+		this.mustOwnTab(sessionId, tabId);
+		return this.aiOperation(sessionId, "tab.activate", { tabId }, async (ctx) => {
+			// reconcileLocked restored the session's persisted active tab; now bind the requested one.
+			const tab = this.mustOwnTab(sessionId, tabId);
+			const bound = await this.bindTabLocked(sessionId, ctx.ab, tab);
+			await this.refreshLocked(sessionId, ctx.ab);
+			const fresh = this.db.getTab(bound.id) ?? bound;
+			return { activeTab: this.tabView(fresh), tabs: this.db.listTabs(sessionId).map((t) => this.tabView(t)) };
+		});
+	}
+
+	// ---------------------------------------------------------------- page interaction
+
+	private sanitizeSnapshotText(text: string): string {
+		return redactText(scrubUrls(text));
+	}
+
+	private sanitizeValue(value: unknown): unknown {
+		if (typeof value === "string") {
+			if (/^https?:\/\//i.test(value)) return sanitizeUrl(value);
+			return redactText(value);
+		}
+		if (Array.isArray(value)) return value.map((v) => this.sanitizeValue(v));
+		if (value && typeof value === "object") {
+			const out: Record<string, unknown> = {};
+			for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = this.sanitizeValue(v);
+			return out;
+		}
+		return value;
+	}
+
+	private async snapshotLocked(sessionId: string, ab: AgentBrowser): Promise<SnapshotResult> {
+		const res = await ab.run(["snapshot", "-i", "-u", "--json"], { timeoutMs: this.cmdTimeout });
+		if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "获取页面快照失败");
+		await this.refreshLocked(sessionId, ab);
+		const active = this.db.listTabs(sessionId).find((t) => t.active === 1) ?? null;
+		const raw = res.data ?? {};
+		const snapshotText = truncate(this.sanitizeSnapshotText(String(raw.snapshot ?? "")), this.settings.snapshotMaxChars);
+		const refs = raw.refs && typeof raw.refs === "object" ? (this.sanitizeValue(raw.refs) as Record<string, unknown>) : {};
+		return {
+			tabId: active?.id ?? null,
+			url: sanitizeUrl(String(raw.origin ?? active?.url ?? "")),
+			title: active?.title ?? "",
+			snapshot: snapshotText,
+			refs,
+		};
+	}
+
+	async snapshot(sessionId: string, opts: { tabId?: string } = {}): Promise<SnapshotResult> {
+		return this.aiOperation(sessionId, "snapshot", { tabId: opts.tabId }, async (ctx) => {
+			this.requireActive(sessionId, ctx.active);
+			return this.snapshotLocked(sessionId, ctx.ab);
+		});
+	}
+
+	async click(sessionId: string, opts: { tabId?: string; ref: string }): Promise<SnapshotResult & { clicked: string }> {
+		const ref = this.validateRef(opts.ref);
+		return this.aiOperation(sessionId, "click", { tabId: opts.tabId, detail: `ref=${ref.slice(0, 80)}` }, async (ctx) => {
+			this.requireActive(sessionId, ctx.active);
+			const res = await ctx.ab.run(["click", ref], { timeoutMs: this.cmdTimeout });
+			if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "点击失败");
+			await new Promise((r) => setTimeout(r, 150));
+			let snap: SnapshotResult;
+			try {
+				snap = await this.snapshotLocked(sessionId, ctx.ab);
+			} catch {
+				await new Promise((r) => setTimeout(r, 350));
+				snap = await this.snapshotLocked(sessionId, ctx.ab);
+			}
+			return { clicked: ref, ...snap };
+		});
+	}
+
+	async fill(sessionId: string, opts: { tabId?: string; ref: string; text: string }): Promise<SnapshotResult & { filled: string }> {
+		const ref = this.validateRef(opts.ref);
+		const text = this.validateText(opts.text);
+		return this.aiOperation(sessionId, "fill", { tabId: opts.tabId, detail: `ref=${ref.slice(0, 80)}` }, async (ctx) => {
+			this.requireActive(sessionId, ctx.active);
+			const res = await ctx.ab.run(["fill", ref, "--", text], { timeoutMs: this.cmdTimeout });
+			if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "输入失败");
+			await new Promise((r) => setTimeout(r, 120));
+			const snap = await this.snapshotLocked(sessionId, ctx.ab);
+			return { filled: ref, ...snap };
+		});
+	}
+
+	async typeText(sessionId: string, opts: { tabId?: string; ref?: string; text: string }): Promise<SnapshotResult & { typed: number }> {
+		const text = this.validateText(opts.text);
+		const ref = opts.ref ? this.validateRef(opts.ref) : undefined;
+		return this.aiOperation(sessionId, "type", { tabId: opts.tabId, detail: ref ? `ref=${ref.slice(0, 80)}` : "focus" }, async (ctx) => {
+			this.requireActive(sessionId, ctx.active);
+			const args = ref ? ["type", ref, "--", text] : ["keyboard", "inserttext", "--", text];
+			const res = await ctx.ab.run(args, { timeoutMs: this.cmdTimeout });
+			if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "输入失败");
+			await new Promise((r) => setTimeout(r, 120));
+			const snap = await this.snapshotLocked(sessionId, ctx.ab);
+			return { typed: text.length, ...snap };
+		});
+	}
+
+	async press(sessionId: string, opts: { tabId?: string; key: string }): Promise<SnapshotResult & { pressed: string }> {
+		const key = this.validateKey(opts.key);
+		return this.aiOperation(sessionId, "press", { tabId: opts.tabId, detail: `key=${key}` }, async (ctx) => {
+			this.requireActive(sessionId, ctx.active);
+			const res = await ctx.ab.run(["press", "--", key], { timeoutMs: this.cmdTimeout });
+			if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "按键失败");
+			await new Promise((r) => setTimeout(r, 150));
+			const snap = await this.snapshotLocked(sessionId, ctx.ab);
+			return { pressed: key, ...snap };
+		});
+	}
+
+	async scroll(sessionId: string, opts: { tabId?: string; direction: string; amount?: number }): Promise<{ scrolled: string; amount: number; url: string; title: string }> {
+		const direction = opts.direction;
+		if (direction !== "up" && direction !== "down") throw invalidRequest("滚动方向仅支持 up 或 down");
+		const amount = opts.amount === undefined ? 600 : Number(opts.amount);
+		if (!Number.isFinite(amount) || amount < 1 || amount > 10000) throw invalidRequest("滚动距离需在 1–10000 像素之间");
+		return this.aiOperation(sessionId, "scroll", { tabId: opts.tabId, detail: `${direction} ${Math.round(amount)}` }, async (ctx) => {
+			const active = this.requireActive(sessionId, ctx.active);
+			const res = await ctx.ab.run(["scroll", direction, String(Math.round(amount))], { timeoutMs: this.cmdTimeout });
+			if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "滚动失败");
+			await new Promise((r) => setTimeout(r, 120));
+			await this.refreshLocked(sessionId, ctx.ab);
+			const fresh = this.db.getTab(active.id) ?? active;
+			return { scrolled: direction, amount: Math.round(amount), url: sanitizeUrl(fresh.url), title: fresh.title };
+		});
+	}
+
+	async screenshot(sessionId: string, opts: { tabId?: string; fullPage?: boolean; format?: string }): Promise<{
+		tabId: string | null;
+		url: string;
+		title: string;
+		mimeType: string;
+		data: string;
+		bytes: number;
+	}> {
+		const fullPage = Boolean(opts.fullPage);
+		const format = opts.format === "jpeg" || opts.format === "jpg" ? "jpeg" : "png";
+		return this.aiOperation(sessionId, "screenshot", { tabId: opts.tabId, detail: `${format}${fullPage ? " full" : ""}` }, async (ctx) => {
+			const active = this.requireActive(sessionId, ctx.active);
+			const dir = path.join(this.config.tmpDir, "shots");
+			mkdirSync(dir, { recursive: true, mode: 0o700 });
+			const file = path.join(dir, `shot_${randomUUID()}${format === "jpeg" ? ".jpg" : ".png"}`);
+			const args = ["screenshot"];
+			if (fullPage) args.push("--full");
+			if (format === "jpeg") args.push("--screenshot-format", "jpeg", "--screenshot-quality", "70");
+			args.push(file);
+			try {
+				const res = await ctx.ab.run(args, { timeoutMs: this.cmdTimeout });
+				if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "截图失败");
+				const buf = readFileSync(file);
+				if (buf.length > 12 * 1024 * 1024) throw upstreamError("截图文件过大");
+				await this.refreshLocked(sessionId, ctx.ab);
+				const fresh = this.db.getTab(active.id) ?? active;
+				return {
+					tabId: active.id,
+					url: sanitizeUrl(fresh.url),
+					title: fresh.title,
+					mimeType: format === "jpeg" ? "image/jpeg" : "image/png",
+					data: buf.toString("base64"),
+					bytes: buf.length,
+				};
+			} finally {
+				try { rmSync(file, { force: true }); } catch { /* ignore */ }
+			}
+		});
+	}
+
+	async waitFor(
+		sessionId: string,
+		opts: { tabId?: string; text?: string; selector?: string; load?: string; urlPattern?: string; timeoutMs?: number },
+	): Promise<{ waited: boolean; condition: string; elapsedMs: number }> {
+		const timeoutMs = opts.timeoutMs === undefined ? 10000 : Math.round(Number(opts.timeoutMs));
+		if (!Number.isFinite(timeoutMs) || timeoutMs < 100 || timeoutMs > 30000) throw invalidRequest("等待时间需在 100–30000 毫秒之间");
+		const kinds = [opts.text !== undefined, opts.selector !== undefined, opts.load !== undefined, opts.urlPattern !== undefined].filter(Boolean).length;
+		if (kinds !== 1) throw invalidRequest("请且仅请提供 text、selector、load、urlPattern 之一");
+		const args = ["wait"];
+		let condition = "";
+		let detail = "";
+		if (opts.text !== undefined) {
+			const text = String(opts.text);
+			if (!text || text.length > 500 || text.trim().startsWith("-")) throw invalidRequest("等待文本无效");
+			args.push("--text", text, "--timeout", String(timeoutMs));
+			condition = "text";
+			detail = "text";
+		} else if (opts.selector !== undefined) {
+			const selector = this.validateRef(opts.selector);
+			args.push(selector, "--state", "visible", "--timeout", String(timeoutMs));
+			condition = "selector";
+			detail = `selector=${selector.slice(0, 80)}`;
+		} else if (opts.load !== undefined) {
+			const load = String(opts.load);
+			if (!["load", "domcontentloaded", "networkidle"].includes(load)) throw invalidRequest("load 仅支持 load、domcontentloaded、networkidle");
+			args.push("--load", load, "--timeout", String(timeoutMs));
+			condition = `load:${load}`;
+			detail = `load=${load}`;
+		} else {
+			const pattern = String(opts.urlPattern);
+			if (!pattern || pattern.length > 500 || pattern.trim().startsWith("-")) throw invalidRequest("URL 模式无效");
+			args.push("--url", pattern, "--timeout", String(timeoutMs));
+			condition = "url";
+			detail = "url";
+		}
+		return this.aiOperation(sessionId, "wait", { tabId: opts.tabId, detail }, async (ctx) => {
+			this.requireActive(sessionId, ctx.active);
+			const started = Date.now();
+			const res = await ctx.ab.run(args, { timeoutMs: timeoutMs + 5000 });
+			if (!res.ok) {
+				if (/timeout|timed out|超时/i.test(res.message ?? "")) throw timeoutError(`等待超时（${timeoutMs}ms）`);
+				throw new AbError(res.code ?? "browser_error", res.message ?? "等待失败");
+			}
+			await this.refreshLocked(sessionId, ctx.ab);
+			return { waited: true, condition, elapsedMs: Date.now() - started };
+		});
+	}
+
+	async history(sessionId: string, action: "back" | "forward" | "reload", tabId?: string): Promise<{ tabId: string; url: string; title: string; tabs: TabView[] }> {
+		return this.aiOperation(sessionId, action, { tabId }, async (ctx) => {
+			const active = this.requireActive(sessionId, ctx.active);
+			const res = await ctx.ab.run([action], { timeoutMs: this.cmdTimeout });
+			if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "历史操作失败");
+			await ctx.ab.run(["wait", "--load", "load", "--timeout", "8000"], { timeoutMs: 12000 }).catch(() => undefined);
+			await this.refreshLocked(sessionId, ctx.ab);
+			const fresh = this.db.getTab(active.id) ?? active;
+			return this.pageInfo(sessionId, fresh);
+		});
+	}
+
+	async extract(sessionId: string, opts: { tabId?: string } = {}): Promise<{ tabId: string; url: string; title: string; contentType: string; content: string; truncated: boolean }> {
+		return this.aiOperation(sessionId, "extract", { tabId: opts.tabId }, async (ctx) => {
+			const active = this.requireActive(sessionId, ctx.active);
+			const res = await ctx.ab.run(["read", "--json"], { timeoutMs: this.cmdTimeout });
+			if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "提取正文失败");
+			await this.refreshLocked(sessionId, ctx.ab);
+			const fresh = this.db.getTab(active.id) ?? active;
+			const content = truncate(redactText(String(res.data?.content ?? "")), this.settings.extractMaxChars);
+			return {
+				tabId: active.id,
+				url: sanitizeUrl(String(res.data?.finalUrl ?? fresh.url)),
+				title: fresh.title,
+				contentType: String(res.data?.contentType ?? "text/plain"),
+				content,
+				truncated: Boolean(res.data?.truncated) || String(res.data?.content ?? "").length > this.settings.extractMaxChars,
+			};
+		});
+	}
+
+	// ---------------------------------------------------------------- files
+
+	/** Store an uploaded file supplied to the gateway API; AI can only reference these files. */
+	saveUpload(sessionId: string, filename: string, data: Buffer): UploadRow {
+		this.mustSession(sessionId);
+		const safeName = sanitizeFilename(filename);
+		if (!safeName) throw invalidRequest("文件名无效");
+		if (data.length > this.settings.maxUploadBytes) throw invalidRequest("上传文件超过大小限制");
+		const id = `u_${randomBytes(6).toString("hex")}`;
+		const dir = path.join(this.config.uploadsDir, sessionId, id);
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const filePath = path.join(dir, safeName);
+		writeFileSync(filePath, data, { mode: 0o600 });
+		const row: UploadRow = { id, session_id: sessionId, filename: safeName, path: filePath, size: data.length, created_at: Date.now() };
+		this.db.insertUpload(row);
+		return row;
+	}
+
+	async upload(sessionId: string, opts: { tabId?: string; ref: string; fileIds: string[] }): Promise<{ uploaded: number; selector: string; files: string[] }> {
+		const ref = this.validateRef(opts.ref);
+		if (!Array.isArray(opts.fileIds) || opts.fileIds.length === 0 || opts.fileIds.length > 10) {
+			throw invalidRequest("请提供 1–10 个已上传文件的 fileId");
+		}
+		const rows: UploadRow[] = [];
+		for (const fileId of opts.fileIds) {
+			if (typeof fileId !== "string") throw invalidRequest("fileId 无效");
+			const row = this.db.getUpload(fileId);
+			if (!row || row.session_id !== sessionId) throw notFound("上传文件不存在或不属于该会话");
+			if (!existsSync(row.path)) throw invalidRequest("上传文件已清理，请重新上传");
+			rows.push(row);
+		}
+		return this.aiOperation(sessionId, "upload", { tabId: opts.tabId, detail: `ref=${ref.slice(0, 60)} files=${rows.length}` }, async (ctx) => {
+			this.requireActive(sessionId, ctx.active);
+			const res = await ctx.ab.run(["upload", ref, ...rows.map((r) => r.path)], { timeoutMs: this.cmdTimeout });
+			if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "文件上传失败");
+			await this.refreshLocked(sessionId, ctx.ab);
+			return { uploaded: Number(res.data?.uploaded ?? rows.length), selector: String(res.data?.selector ?? ref), files: rows.map((r) => r.filename) };
+		});
+	}
+
+	private downloadView(d: DownloadRow) {
+		return {
+			downloadId: d.id,
+			filename: d.filename,
+			size: d.size,
+			url: d.url ? sanitizeUrl(d.url) : null,
+			contentType: d.content_type ?? "application/octet-stream",
+			createdAt: d.created_at,
+			contentPath: `/api/v1/sessions/${d.session_id}/downloads/${d.id}/content`,
+		};
+	}
+
+	async download(sessionId: string, opts: { tabId?: string; ref: string }): Promise<ReturnType<SessionManager["downloadView"]>> {
+		const ref = this.validateRef(opts.ref);
+		return this.aiOperation(sessionId, "download", { tabId: opts.tabId, detail: `ref=${ref.slice(0, 60)}` }, async (ctx) => {
+			const active = this.requireActive(sessionId, ctx.active);
+			const reqId = `d_${randomBytes(5).toString("hex")}`;
+			const watchDir = path.join(this.config.tmpDir, `dl-${reqId}`);
+			mkdirSync(watchDir, { recursive: true, mode: 0o700 });
+			try {
+				await this.chromium.setTabDownloadDir(active.target_id, watchDir);
+				const beforeUrl = active.url;
+				const clickRes = await ctx.ab.run(["click", ref], { timeoutMs: this.cmdTimeout });
+				if (!clickRes.ok) throw new AbError(clickRes.code ?? "browser_error", clickRes.message ?? "触发下载失败");
+				const deadline = Date.now() + 15000;
+				let completed: { path: string; name: string; size: number } | undefined;
+				let lastSize = -1;
+				let stableSince = 0;
+				while (Date.now() < deadline && !completed) {
+					const files = readdirSync(watchDir);
+					const pending = files.some((f) => f.endsWith(".crdownload") || f.endsWith(".tmp"));
+					const ready = files.filter((f) => !f.endsWith(".crdownload") && !f.endsWith(".tmp"));
+					for (const name of ready) {
+						const p = path.join(watchDir, name);
+						const st = statSync(p);
+						if (st.size > this.settings.maxDownloadBytes) throw invalidRequest("下载文件超过大小限制");
+						if (st.size > 0 && st.size === lastSize) {
+							if (!stableSince) stableSince = Date.now();
+							if (Date.now() - stableSince >= 250) completed = { path: p, name, size: st.size };
+						} else {
+							lastSize = st.size;
+							stableSince = 0;
+						}
+						if (completed) break;
+					}
+					if (completed) break;
+					if (!pending && Date.now() - (deadline - 15000) > 2500) {
+						// No file and page might have navigated instead of downloading.
+						const urls = await ctx.ab.run(["get", "url"], { timeoutMs: 5000 });
+						const nowUrl = urls.ok ? String(urls.data?.url ?? "") : "";
+						if (nowUrl && nowUrl !== beforeUrl) break;
+					}
+					await new Promise((r) => setTimeout(r, 150));
+				}
+				if (!completed) throw timeoutError("等待下载超时，目标可能不是下载链接");
+				const filename = sanitizeFilename(completed.name) || `download_${reqId}`;
+				const finalDir = path.join(this.config.downloadsDir, sessionId);
+				mkdirSync(finalDir, { recursive: true, mode: 0o700 });
+				const finalPath = path.join(finalDir, `${reqId}__${filename}`);
+				renameSync(completed.path, finalPath);
+				const row: DownloadRow = {
+					id: reqId,
+					session_id: sessionId,
+					tab_id: active.id,
+					filename,
+					path: finalPath,
+					size: completed.size,
+					url: sanitizeUrl(beforeUrl),
+					content_type: guessContentType(filename),
+					created_at: Date.now(),
+				};
+				this.db.insertDownload(row);
+				await this.refreshLocked(sessionId, ctx.ab);
+				return this.downloadView(row);
+			} finally {
+				try { rmSync(watchDir, { recursive: true, force: true }); } catch { /* ignore */ }
+			}
+		});
+	}
+
+	listDownloads(sessionId: string) {
+		this.mustSession(sessionId);
+		return this.db.listDownloads(sessionId).map((d) => this.downloadView(d));
+	}
+
+	getDownload(sessionId: string, downloadId: string): DownloadRow {
+		const row = this.db.getDownload(downloadId);
+		if (!row || row.session_id !== sessionId) throw notFound("下载记录不存在");
+		if (!existsSync(row.path)) throw notFound("下载文件已不存在");
+		return row;
+	}
+
+	deleteDownload(sessionId: string, downloadId: string) {
+		const row = this.db.getDownload(downloadId);
+		if (!row || row.session_id !== sessionId) throw notFound("下载记录不存在");
+		try { rmSync(row.path, { force: true }); } catch { /* ignore */ }
+		this.db.deleteDownload(downloadId);
+		return { deleted: true as const };
+	}
+
+	// ---------------------------------------------------------------- takeover
+
+	/** Wait for in-flight AI work, then hand control to a human (or resume with the same token). */
+	async beginTakeover(sessionId: string, existingToken?: string): Promise<{ token: string; acquiredAt: number; resumed: boolean }> {
+		this.mustSession(sessionId);
+		return this.queue(sessionId, async () => {
+			const res = this.controller.claim(sessionId, existingToken);
+			this.record({ sessionId, action: "takeover.claim", ok: true, detail: res.resumed ? "resumed" : "new" });
+			return res;
+		});
+	}
+
+	endTakeover(sessionId: string, token: string) {
+		this.mustSession(sessionId);
+		this.controller.release(sessionId, token);
+		this.record({ sessionId, action: "takeover.release", ok: true });
+		return this.controller.state(sessionId);
+	}
+
+	forceReleaseTakeover(sessionId: string) {
+		this.mustSession(sessionId);
+		this.controller.forceRelease(sessionId);
+		this.record({ sessionId, action: "takeover.force_release", ok: true });
+		return this.controller.state(sessionId);
+	}
+
+	// ---------------------------------------------------------------- streaming / resources / logs
+
+	/** Port of the session's agent-browser WebSocket stream server (loopback only). */
+	async ensureStreamPort(sessionId: string): Promise<number> {
+		const cached = this.streamPorts.get(sessionId);
+		if (cached) return cached;
+		this.mustSession(sessionId);
+		await this.ensureRecovered();
+		return this.queue(sessionId, async () => {
+			const again = this.streamPorts.get(sessionId);
+			if (again) return again;
+			const session = this.mustSession(sessionId);
+			const ab = this.abFor(session);
+			const res = await ab.run(["stream", "enable"], { timeoutMs: 10000 });
+			if (!res.ok) throw upstreamError("无法开启实时画面");
+			const port = Number(res.data?.port);
+			if (!Number.isInteger(port) || port <= 0) throw upstreamError("实时画面端口无效");
+			this.streamPorts.set(sessionId, port);
+			return port;
+		});
+	}
+
+	invalidateStream(sessionId: string) {
+		this.streamPorts.delete(sessionId);
+	}
+
+	viewportInfo() {
+		const vp = this.settings.viewport;
+		return { width: vp.width, height: vp.height, dpr: vp.dpr, mobile: vp.mobile };
+	}
+
+	streamDefaults(sessionId: string) {
+		const session = this.mustSession(sessionId);
+		return { quality: this.qualityFor(session), maxFps: this.maxFpsFor(session) };
+	}
+
+	overview() {
+		const sessions = this.db.listSessions();
+		const tabs = this.db.listAllTabs();
+		const info = this.chromium.getInfo();
+		const resources = sampleResources(info.pid);
+		return {
+			browser: info,
+			counts: {
+				sessions: sessions.length,
+				tabs: tabs.length,
+				humanControlled: sessions.filter((s) => this.controller.isHuman(s.id)).length,
+			},
+			controller: {
+				registry: "in-memory",
+			},
+			resources,
+			settings: this.settings,
+			config: this.config.publicInfo(),
+			time: Date.now(),
+		};
+	}
+
+	resources(): { browser: ReturnType<ChromiumManager["getInfo"]>; resources: ResourceSnapshot } {
+		const info = this.chromium.getInfo();
+		return { browser: info, resources: sampleResources(info.pid) };
+	}
+
+	listLogs(opts: { limit?: number; beforeId?: number; sessionId?: string; ok?: boolean }) {
+		this.db.trimLogs(this.settings.logRetentionDays);
+		const rows = this.db.listLogs(opts);
+		return rows.map((r) => ({
+			id: r.id,
+			time: r.ts,
+			sessionId: r.session_id,
+			action: r.action,
+			tabId: r.tab_id,
+			url: r.url,
+			ok: r.ok === 1,
+			errorCode: r.error_code,
+			error: r.error,
+			durationMs: r.duration_ms,
+			detail: r.detail,
+		}));
+	}
+}
+
+function sanitizeFilename(name: string): string {
+	const base = path.basename(String(name ?? "")).replace(/[\u0000-\u001f<>:"/\\|?*]/g, "_").replace(/^\.+/, "").trim();
+	return base.slice(0, 120);
+}
+
+function guessContentType(filename: string): string {
+	const ext = path.extname(filename).toLowerCase();
+	const map: Record<string, string> = {
+		".txt": "text/plain; charset=utf-8",
+		".html": "text/html; charset=utf-8",
+		".htm": "text/html; charset=utf-8",
+		".json": "application/json",
+		".csv": "text/csv",
+		".pdf": "application/pdf",
+		".png": "image/png",
+		".jpg": "image/jpeg",
+		".jpeg": "image/jpeg",
+		".gif": "image/gif",
+		".webp": "image/webp",
+		".zip": "application/zip",
+		".xml": "application/xml",
+	};
+	return map[ext] ?? "application/octet-stream";
+}
+
+export { conflict as takeoverConflict, forbidden as takeoverForbidden };

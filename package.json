@@ -4,16 +4,20 @@
   "description": "Standalone browser gateway for AI agents: shared Chromium over CDP, isolated sessions and tabs, live streaming, human takeover, admin console.",
   "license": "MIT",
   "type": "module",
-  "engines": { "node": ">=22.13.0" },
-  "bin": { "browser-gateway": "dist/index.js" },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "browser-gateway": "dist/index.js"
+  },
   "scripts": {
     "build:web": "tsc -p web/tsconfig.json",
     "build:server": "tsc -p tsconfig.json",
     "build": "npm run build:server && npm run build:web",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit",
-    "dev": "npm run build:web && node --watch --experimental-strip-types --disable-warning=ExperimentalWarning src/index.ts",
+    "dev": "npm run build:web && node --watch --experimental-transform-types --disable-warning=ExperimentalWarning src/index.ts",
     "start": "node --disable-warning=ExperimentalWarning dist/index.js",
-    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --test-concurrency=1 test/*.test.ts"
+    "test": "node --experimental-transform-types --disable-warning=ExperimentalWarning --test --test-concurrency=1 test/*.test.ts"
   },
   "dependencies": {
     "agent-browser": "0.45.1",

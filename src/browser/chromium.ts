@@ -1,0 +1,375 @@
+/**
+ * Lifecycle of the single shared Chromium instance:
+ * launch with a private profile + random loopback debugging port, adopt on restart,
+ * health checks, crash recovery, and gateway-side CDP helpers (orphan cleanup, downloads).
+ */
+import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import path from "node:path";
+import type { Config } from "../config.ts";
+import type { GuardProxy } from "./guard-proxy.ts";
+import { CdpClient } from "./cdp.ts";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export interface BrowserPublicInfo {
+	running: boolean;
+	version: string;
+	pid: number | null;
+	uptimeMs: number;
+	restarts: number;
+	adopted: boolean;
+	headless: boolean;
+	profile: string;
+}
+
+interface TargetInfo {
+	targetId: string;
+	type: string;
+	title?: string;
+	url?: string;
+	attached?: boolean;
+}
+
+export class ChromiumManager extends EventEmitter {
+	private child?: ChildProcess;
+	private cdpClient?: CdpClient;
+	private cdpPort = 0;
+	private version = "";
+	private startedAt = 0;
+	private restarts = 0;
+	private adopted = false;
+	private launchPromise?: Promise<void>;
+	private monitorTimer?: NodeJS.Timeout;
+	private healthFailures = 0;
+	private stopping = false;
+	private paused = false;
+	private relaunchScheduled = false;
+	private restartedPending = false;
+	private readonly downloadSessions = new Map<string, string>();
+
+	constructor(private readonly config: Config, private readonly guard: GuardProxy) {
+		super();
+		this.guard.blockPort(config.port);
+	}
+
+	get port() {
+		return this.cdpPort;
+	}
+
+	get running() {
+		return Boolean(this.cdpClient && !this.cdpClient.closed);
+	}
+
+	get cdp(): CdpClient | undefined {
+		return this.cdpClient;
+	}
+
+	getInfo(): BrowserPublicInfo {
+		return {
+			running: this.running,
+			version: this.version,
+			pid: this.child?.pid ?? null,
+			uptimeMs: this.startedAt && this.running ? Date.now() - this.startedAt : 0,
+			restarts: this.restarts,
+			adopted: this.adopted,
+			headless: this.config.headless,
+			profile: this.config.profileDir,
+		};
+	}
+
+	async ensure(): Promise<void> {
+		if (this.running) return;
+		this.launchPromise ??= this.launchOrAdopt().finally(() => { this.launchPromise = undefined; });
+		try {
+			await this.launchPromise;
+		} catch (err) {
+			this.scheduleRelaunch(1500);
+			throw err;
+		}
+	}
+
+	/** Explicit restart (admin action). Tabs are recreated by the session manager on "restarted". */
+	async restart(): Promise<void> {
+		this.paused = true;
+		try {
+			await this.stopBrowser();
+		} finally {
+			this.paused = false;
+		}
+		this.restarts++;
+		this.restartedPending = true;
+		await this.ensure();
+		this.flushRestarted();
+	}
+
+	private flushRestarted() {
+		if (!this.restartedPending) return;
+		this.restartedPending = false;
+		this.emit("restarted", { restarts: this.restarts });
+	}
+
+	private scheduleRelaunch(delayMs = 800) {
+		if (this.stopping || this.relaunchScheduled || this.running) return;
+		this.relaunchScheduled = true;
+		setTimeout(() => {
+			this.relaunchScheduled = false;
+			if (this.stopping || this.running) return;
+			this.restarts++;
+			this.restartedPending = true;
+			this.ensure()
+				.then(() => this.flushRestarted())
+				.catch(() => this.scheduleRelaunch(2000));
+		}, delayMs).unref?.();
+	}
+
+	private async launchOrAdopt() {
+		if (this.stopping) throw new Error("浏览器实例正在关闭");
+		if (await this.adoptExisting()) return;
+		await this.launchFresh();
+	}
+
+	/** Reconnect to a browser still running from a previous gateway process using our profile. */
+	private async adoptExisting(): Promise<boolean> {
+		const portFile = path.join(this.config.profileDir, "DevToolsActivePort");
+		if (!existsSync(portFile)) return false;
+		try {
+			const port = Number(readFileSync(portFile, "utf8").split("\n")[0]?.trim());
+			if (!Number.isInteger(port) || port <= 0) return false;
+			const version = await this.fetchVersion(port, 1500);
+			if (!version?.webSocketDebuggerUrl) return false;
+			const client = await CdpClient.connect(version.webSocketDebuggerUrl);
+			const info = await client.send<{ product: string }>("Browser.getVersion", {}, undefined, 3000);
+			this.attachClient(client, port, info.product ?? "", true);
+			return true;
+		} catch {
+			try { rmSync(path.join(this.config.profileDir, "DevToolsActivePort"), { force: true }); } catch { /* ignore */ }
+			return false;
+		}
+	}
+
+	private async fetchVersion(port: number, timeoutMs: number): Promise<{ webSocketDebuggerUrl?: string; Browser?: string } | undefined> {
+		try {
+			const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) });
+			if (!res.ok) return undefined;
+			return (await res.json()) as { webSocketDebuggerUrl?: string; Browser?: string };
+		} catch {
+			return undefined;
+		}
+	}
+
+	private async launchFresh() {
+		const guardPort = this.guard.listenPort || (await this.guard.start());
+		mkdirSync(this.config.profileDir, { recursive: true, mode: 0o700 });
+		const portFile = path.join(this.config.profileDir, "DevToolsActivePort");
+		try { rmSync(portFile, { force: true }); } catch { /* ignore */ }
+		const vp = this.config.settingsValue.viewport;
+		const args = [
+			...(this.config.headless ? ["--headless=new"] : []),
+			"--no-sandbox",
+			"--disable-gpu",
+			"--disable-dev-shm-usage",
+			"--no-first-run",
+			"--no-default-browser-check",
+			"--disable-session-crashed-bubble",
+			"--disable-features=Translate,MediaRouter,OptimizationHints",
+			"--password-store=basic",
+			"--hide-scrollbars",
+			"--remote-debugging-address=127.0.0.1",
+			"--remote-debugging-port=0",
+			`--user-data-dir=${this.config.profileDir}`,
+			`--window-size=${vp.width},${vp.height}`,
+			`--proxy-server=http://127.0.0.1:${guardPort}`,
+			"--proxy-bypass-list=<-loopback>",
+			"about:blank",
+		];
+		const child = spawn(this.config.chromeBin, args, { stdio: ["ignore", "ignore", "ignore"] });
+		this.child = child;
+		let exited = false;
+		child.once("exit", () => {
+			exited = true;
+			if (this.child !== child) return;
+			this.child = undefined;
+			if (this.paused || this.stopping) return;
+			const client = this.cdpClient;
+			this.cdpClient = undefined;
+			client?.close();
+			this.handleLoss();
+		});
+		child.once("error", () => { exited = true; });
+
+		const deadline = Date.now() + 30000;
+		let attached = false;
+		while (Date.now() < deadline && !attached) {
+			if (exited) throw new Error(`Chromium 提前退出（${this.config.chromeBin}）`);
+			try {
+				const first = readFileSync(portFile, "utf8").split("\n")[0]?.trim();
+				const port = Number(first);
+				if (Number.isInteger(port) && port > 0) {
+					const v = await this.fetchVersion(port, 500);
+					if (v?.webSocketDebuggerUrl) {
+						const client = await CdpClient.connect(v.webSocketDebuggerUrl);
+						const info = await client.send<{ product: string }>("Browser.getVersion", {}, undefined, 3000);
+						this.attachClient(client, port, info.product ?? v.Browser ?? "", false);
+						attached = true;
+					}
+				}
+			} catch { /* not ready yet */ }
+			if (!attached) await sleep(120);
+		}
+		if (!attached) {
+			try { child.kill("SIGKILL"); } catch { /* ignore */ }
+			throw new Error("Chromium 调试端口未就绪");
+		}
+	}
+
+	private attachClient(client: CdpClient, port: number, version: string, adopted: boolean) {
+		const previous = this.cdpClient;
+		this.cdpClient = client;
+		if (previous && previous !== client) previous.close();
+		this.cdpPort = port;
+		this.version = version;
+		this.startedAt = Date.now();
+		this.adopted = adopted;
+		this.healthFailures = 0;
+		this.downloadSessions.clear();
+		this.guard.blockPort(port);
+		client.onClose(() => {
+			if (this.cdpClient !== client) return;
+			this.cdpClient = undefined;
+			this.handleLoss();
+		});
+		this.startMonitor();
+	}
+
+	private startMonitor() {
+		if (this.monitorTimer) clearInterval(this.monitorTimer);
+		this.monitorTimer = setInterval(() => void this.checkHealth(), 5000);
+		this.monitorTimer.unref?.();
+	}
+
+	private async checkHealth() {
+		const client = this.cdpClient;
+		if (this.stopping || !client || client.closed) return;
+		try {
+			await client.send("Browser.getVersion", {}, undefined, 3000);
+			this.healthFailures = 0;
+		} catch {
+			this.healthFailures++;
+			if (this.healthFailures >= 2 && this.cdpClient === client) {
+				this.cdpClient = undefined;
+				client.close();
+				this.handleLoss();
+			}
+		}
+	}
+
+	private handleLoss() {
+		if (this.stopping || this.paused) return;
+		this.version = "";
+		this.cdpPort = 0;
+		this.restartedPending = true;
+		if (this.monitorTimer) { clearInterval(this.monitorTimer); this.monitorTimer = undefined; }
+		if (this.child) {
+			// A live child process with a dead CDP socket: kill it so relaunching can reuse the profile.
+			try { this.child.kill("SIGKILL"); } catch { /* ignore */ }
+			this.child = undefined;
+		}
+		this.emit("down");
+		this.scheduleRelaunch();
+	}
+
+	/** Close page targets the gateway does not own (leftovers from a crash or prior run). */
+	async closeOrphanTargets(ownedTargetIds: Set<string>): Promise<number> {
+		if (!this.cdpClient) return 0;
+		try {
+			const { targetInfos } = await this.cdpClient.send<{ targetInfos: TargetInfo[] }>("Target.getTargets");
+			let closed = 0;
+			for (const t of targetInfos ?? []) {
+				if (t.type !== "page") continue;
+				if (ownedTargetIds.has(t.targetId)) continue;
+				await this.cdpClient.send("Target.closeTarget", { targetId: t.targetId }).catch(() => {});
+				closed++;
+			}
+			return closed;
+		} catch {
+			return 0;
+		}
+	}
+
+	private async attachTabSession(targetId: string): Promise<string | undefined> {
+		const client = this.cdpClient;
+		if (!client) return undefined;
+		let sessionId = this.downloadSessions.get(targetId);
+		if (sessionId) return sessionId;
+		try {
+			const attached = await client.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+			sessionId = attached.sessionId;
+			this.downloadSessions.set(targetId, sessionId);
+			return sessionId;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** Route downloads triggered by a specific tab into a gateway-controlled directory. */
+	async setTabDownloadDir(targetId: string, downloadDir: string): Promise<void> {
+		const client = this.cdpClient;
+		if (!client) throw new Error("浏览器未运行");
+		mkdirSync(downloadDir, { recursive: true, mode: 0o700 });
+		const sessionId = await this.attachTabSession(targetId);
+		if (!sessionId) throw new Error("目标标签页不可用");
+		await client.send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: downloadDir }, sessionId);
+	}
+
+	/** Apply page-level emulation (user agent + touch) to one tab over CDP; viewport is set via agent-browser `set viewport`. */
+	async applyPageEmulation(targetId: string, emu: { mobile: boolean; userAgent: string }): Promise<boolean> {
+		const client = this.cdpClient;
+		if (!client) return false;
+		const sessionId = await this.attachTabSession(targetId);
+		if (!sessionId) return false;
+		try {
+			await client.send("Emulation.setUserAgentOverride", {
+				userAgent: emu.userAgent,
+				platform: emu.mobile ? "Android" : "Linux x86_64",
+			}, sessionId);
+			await client.send("Emulation.setTouchEmulationEnabled", {
+				enabled: emu.mobile,
+				maxTouchPoints: emu.mobile ? 5 : 1,
+			}, sessionId);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	async close() {
+		this.stopping = true;
+		if (this.monitorTimer) clearInterval(this.monitorTimer);
+		await this.stopBrowser();
+		await this.guard.close();
+	}
+
+	private async stopBrowser() {
+		const client = this.cdpClient;
+		this.cdpClient = undefined;
+		if (client && !client.closed) {
+			await client.send("Browser.close", {}, undefined, 3000).catch(() => {});
+			await sleep(300);
+			client.close();
+		}
+		if (this.child) {
+			try { this.child.kill("SIGTERM"); } catch { /* ignore */ }
+			const child = this.child;
+			this.child = undefined;
+			if (!child.killed) {
+				await sleep(300);
+				try { child.kill("SIGKILL"); } catch { /* ignore */ }
+			}
+		}
+		this.cdpPort = 0;
+		this.version = "";
+		this.startedAt = 0;
+	}
+}
