@@ -1,0 +1,12 @@
+node_modules
+dist
+web/build
+data
+.git
+.gitignore
+*.log
+*.tsbuildinfo
+.env
+docs
+test
+README.md

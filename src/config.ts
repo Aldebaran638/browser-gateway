@@ -126,6 +126,7 @@ export class Config {
 	readonly chromeBin: string;
 	readonly token: string;
 	readonly headless: boolean;
+	readonly tokenSource: "env" | "data";
 	readonly rootDir = ROOT_DIR;
 	readonly profileDir: string;
 	readonly socketDir: string;
@@ -154,7 +155,18 @@ export class Config {
 		if (!found) throw new Error("未找到 Chromium，请设置 CHROME_BIN 或安装 Chromium");
 		this.chromeBin = found;
 		this.headless = process.env.HEADLESS !== "false";
-		this.token = overrides.token ?? process.env.GATEWAY_TOKEN ?? this.loadOrCreateToken();
+		const envToken = (process.env.GATEWAY_TOKEN ?? "").trim();
+		const overrideToken = (overrides.token ?? "").trim();
+		if (overrideToken) {
+			this.token = overrideToken;
+			this.tokenSource = "env";
+		} else if (envToken) {
+			this.token = envToken;
+			this.tokenSource = "env";
+		} else {
+			this.token = this.loadOrCreateToken();
+			this.tokenSource = "data";
+		}
 		this.runtime = { host: this.host, port: this.port, dataDir: this.dataDir, chromeBin: this.chromeBin, headless: this.headless };
 	}
 
@@ -195,7 +207,7 @@ export class Config {
 			dataDir: this.dataDir,
 			chromeBin: this.chromeBin,
 			headless: this.headless,
-			tokenSource: process.env.GATEWAY_TOKEN ? "env" : "data/token",
+			tokenSource: this.tokenSource === "env" ? "env" : "data/token",
 		};
 	}
 }

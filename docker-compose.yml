@@ -1,0 +1,25 @@
+services:
+  browser-gateway:
+    build: .
+    image: browser-gateway:latest
+    container_name: browser-gateway
+    restart: unless-stopped
+    ports:
+      # 只绑定宿主机回环地址；调试端口与流端口都不会暴露到容器外
+      - "127.0.0.1:4786:4786"
+    environment:
+      # 建议在 .env 中设置 GATEWAY_TOKEN；未设置时首次启动生成到 /data/token（0600）
+      GATEWAY_TOKEN: ${GATEWAY_TOKEN:-}
+      HOST: 0.0.0.0
+      PORT: 4786
+      DATA_DIR: /data
+    volumes:
+      # 持久化：SQLite、浏览器 profile、上传下载文件、agent-browser 会话状态
+      - ./data:/data
+    shm_size: "1gb"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4786/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s

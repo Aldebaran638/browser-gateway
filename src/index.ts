@@ -91,7 +91,7 @@ async function main() {
 	const port = typeof address === "object" && address ? address.port : config.port;
 	process.stdout.write(
 		`Browser Gateway 已启动：http://${config.host}:${port}\n` +
-		`管理后台：http://${config.host}:${port}/ （Token ${process.env.GATEWAY_TOKEN ? "来自环境变量 GATEWAY_TOKEN" : `位于 ${config.dataDir}/token`}）\n`,
+		`管理后台：http://${config.host}:${port}/ （Token ${config.tokenSource === "env" ? "来自环境变量 GATEWAY_TOKEN" : `位于 ${config.dataDir}/token`}）\n`,
 	);
 
 	// Launch/adopt Chromium and recover persisted sessions. Failures keep serving /healthz=503 and retry.

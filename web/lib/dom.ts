@@ -110,6 +110,33 @@ function closeModalAsCancel() {
 }
 
 // ---------------- 点击触发锚定浮层 ----------------
+/** 让浮层留在视口内：默认右对齐，越界时改左对齐或向上展开。 */
+function positionPopover(menu: HTMLElement) {
+	const margin = 10;
+	const rect = menu.getBoundingClientRect();
+	if (rect.left < margin) {
+		const rightAligned = rect;
+		menu.classList.add("align-left");
+		const adjusted = menu.getBoundingClientRect();
+		if (adjusted.right > window.innerWidth - margin && rightAligned.right <= window.innerWidth - margin) {
+			menu.classList.remove("align-left");
+		}
+	} else if (rect.right > window.innerWidth - margin) {
+		menu.classList.add("align-left");
+		const adjusted = menu.getBoundingClientRect();
+		if (adjusted.right > window.innerWidth - margin) {
+			menu.classList.remove("align-left");
+		}
+	}
+	const vr = menu.getBoundingClientRect();
+	if (vr.bottom > window.innerHeight - margin) {
+		const upRect = menu.getBoundingClientRect();
+		menu.classList.add("up");
+		const after = menu.getBoundingClientRect();
+		if (after.top < margin && upRect.bottom <= window.innerHeight - margin) menu.classList.remove("up");
+	}
+}
+
 export function closePopovers(except?: HTMLElement) {
 	for (const el of document.querySelectorAll<HTMLElement>(".popover.open")) {
 		if (except && el === except) continue;
@@ -130,8 +157,10 @@ export function initUi() {
 			if (menu) {
 				const willOpen = !menu.classList.contains("open");
 				closePopovers(willOpen ? menu : undefined);
+				menu.classList.remove("align-left", "up");
 				menu.classList.toggle("open", willOpen);
 				trigger.setAttribute("aria-expanded", willOpen ? "true" : "false");
+				if (willOpen) positionPopover(menu);
 			}
 			return;
 		}
