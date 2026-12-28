@@ -11,6 +11,7 @@ import { WebSocket } from "ws";
 import type { ControllerRegistry } from "./controller.ts";
 import type { SessionManager } from "./manager.ts";
 import { sanitizeUrl } from "../sanitize.ts";
+import { GatewayError } from "../errors.ts";
 
 interface Client {
 	id: string;
@@ -221,8 +222,9 @@ export class StreamBridge {
 			if (this.closed || this.clients.size === 0) return;
 			await this.connectUpstream(port);
 		} catch (err) {
-			this.broadcast({ type: "status", connected: false, error: "stream_unavailable" });
-			this.scheduleReconnect();
+			const noTabs = err instanceof GatewayError && err.code === "no_tabs";
+			this.broadcast({ type: "status", connected: false, error: noTabs ? "no_tabs" : "stream_unavailable" });
+			this.scheduleReconnect(noTabs ? 2500 : 600);
 		} finally {
 			this.reconnecting = false;
 		}
@@ -261,13 +263,13 @@ export class StreamBridge {
 		});
 	}
 
-	private scheduleReconnect() {
+	private scheduleReconnect(delayMs = 600) {
 		if (this.closed || this.reconnectTimer) return;
 		this.reconnectTimer = setTimeout(() => {
 			this.reconnectTimer = undefined;
 			if (this.closed || this.clients.size === 0) return;
 			void this.ensureUpstream();
-		}, 600);
+		}, delayMs);
 		this.reconnectTimer.unref?.();
 	}
 

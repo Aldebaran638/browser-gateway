@@ -725,11 +725,11 @@ export class SessionManager {
 	async updateSession(id: string, patch: { label?: unknown; quality?: unknown; maxFps?: unknown }): Promise<SessionView> {
 		const session = this.mustSession(id);
 		const update: { label?: string | null; quality?: number | null; max_fps?: number | null; updated_at: number } = { updated_at: Date.now() };
-		if ("label" in patch) {
+		if (patch.label !== undefined) {
 			update.label = typeof patch.label === "string" ? patch.label.replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 80) || null : null;
 		}
 		let qualityChanged = false;
-		if ("quality" in patch) {
+		if (patch.quality !== undefined) {
 			if (patch.quality === null || patch.quality === "") {
 				update.quality = null;
 			} else {
@@ -739,7 +739,7 @@ export class SessionManager {
 			}
 			qualityChanged = (update.quality ?? this.settings.streamQuality) !== this.qualityFor(session);
 		}
-		if ("maxFps" in patch) {
+		if (patch.maxFps !== undefined) {
 			if (patch.maxFps === null || patch.maxFps === "") {
 				update.max_fps = null;
 			} else {
@@ -1343,9 +1343,9 @@ export class SessionManager {
 		return this.queue(sessionId, async () => {
 			const again = this.streamPorts.get(sessionId);
 			if (again) return again;
-			const session = this.mustSession(sessionId);
-			const ab = this.abFor(session);
-			const res = await ab.run(["stream", "enable"], { timeoutMs: 10000 });
+			const ctx = await this.reconcileLocked(sessionId);
+			if (!ctx.tabs.length) throw new GatewayError("no_tabs", 404, "会话暂无标签页，无法提供实时画面");
+			const res = await ctx.ab.run(["stream", "enable"], { timeoutMs: 10000 });
 			if (!res.ok) throw upstreamError("无法开启实时画面");
 			const port = Number(res.data?.port);
 			if (!Number.isInteger(port) || port <= 0) throw upstreamError("实时画面端口无效");
