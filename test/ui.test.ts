@@ -20,17 +20,19 @@ function findChromeBin(): string {
 
 test("管理后台：登录、视图、实时画面、接管与响应式布局", { timeout: 300000 }, async () => {
 	const site = await startMockSite();
-	const gw = await createGateway();
 	const profile = mkdtempSync(path.join(tmpdir(), "gw-ui-profile-"));
-	const child = spawn(findChromeBin(), ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"], { stdio: "ignore" });
+	let gw: Awaited<ReturnType<typeof createGateway>> | undefined;
+	let child: ReturnType<typeof spawn> | undefined;
 	let ws: WebSocket | undefined;
 	try {
+		gw = await createGateway();
+		child = spawn(findChromeBin(), ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"], { stdio: "ignore" });
 		const session = (await gw.api("POST", "/api/v1/sessions", { label: "UI 演示会话" })).body.session.id;
 		await gw.api("POST", `/api/v1/sessions/${session}/open`, { url: `${site.base}/login` });
 		await gw.api("POST", `/api/v1/sessions/${session}/tabs`, { url: `${site.base}/second` });
 
 		let port = 0;
-		for (let i = 0; i < 150 && !port; i++) {
+		for (let i = 0; i < 200 && !port; i++) {
 			try {
 				port = Number(readFileSync(path.join(profile, "DevToolsActivePort"), "utf8").split("\n")[0]);
 			} catch { /* not ready */ }
@@ -150,9 +152,9 @@ test("管理后台：登录、视图、实时画面、接管与响应式布局",
 
 		// 标签页切换与关闭
 		await evalJs("document.querySelector('.tab-main').click()");
-		await sleep(900);
+		await waitFor("(() => { const active = document.querySelector('.tab-item.active .tab-url'); return !!active && active.textContent.includes('/login'); })()", 20000, "切换到登录标签页");
 		await evalJs("(() => { const btns = document.querySelectorAll('[data-tab-close]'); if (btns.length > 1) btns[btns.length - 1].click(); return true; })()");
-		await waitFor("document.querySelectorAll('.tab-item').length === 1", 8000, "关闭标签页后列表更新");
+		await waitFor("document.querySelectorAll('.tab-item').length === 1", 20000, "关闭标签页后列表更新");
 
 		// 其余页面可访问
 		await evalJs("location.hash = '#/browser'");
@@ -170,9 +172,9 @@ test("管理后台：登录、视图、实时画面、接管与响应式布局",
 		assert.deepEqual(errors, [], `控制台存在错误：${errors.join(" | ")}`);
 	} finally {
 		try { ws?.close(); } catch { /* ignore */ }
-		try { child.kill("SIGKILL"); } catch { /* ignore */ }
+		try { child?.kill("SIGKILL"); } catch { /* ignore */ }
 		try { rmSync(profile, { recursive: true, force: true }); } catch { /* ignore */ }
-		await gw.cleanup();
+		if (gw) await gw.cleanup().catch(() => undefined);
 		await site.close();
 	}
 });

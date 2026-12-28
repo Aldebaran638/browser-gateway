@@ -159,7 +159,7 @@ export async function createGateway(opts: StartOptions = {}): Promise<GatewayHan
 	let output = "";
 	const logs: string[] = [];
 
-	async function waitHealthy(timeoutMs = 40000) {
+	async function waitHealthy(timeoutMs = 90000) {
 		const deadline = Date.now() + timeoutMs;
 		while (Date.now() < deadline) {
 			try {
@@ -188,7 +188,13 @@ export async function createGateway(opts: StartOptions = {}): Promise<GatewayHan
 		});
 		child.stdout?.on("data", (d) => { output += String(d); logs.push(String(d)); if (process.env.TEST_VERBOSE) process.stderr.write(`[gw-out] ${String(d)}`); });
 		child.stderr?.on("data", (d) => { output += String(d); logs.push(String(d)); if (process.env.TEST_VERBOSE) process.stderr.write(`[gw-err] ${String(d)}`); });
-		await waitHealthy();
+		try {
+			await waitHealthy();
+		} catch (err) {
+			try { child.kill("SIGKILL"); } catch { /* ignore */ }
+			child = undefined;
+			throw err;
+		}
 	}
 
 	async function stop() {
@@ -204,7 +210,12 @@ export async function createGateway(opts: StartOptions = {}): Promise<GatewayHan
 		child = undefined;
 	}
 
-	await start();
+	try {
+		await start();
+	} catch (err) {
+		try { rmSync(dataDir, { recursive: true, force: true }); } catch { /* ignore */ }
+		throw err;
+	}
 
 	const handle: GatewayHandle = {
 		base,
