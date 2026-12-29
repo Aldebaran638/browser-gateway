@@ -23,7 +23,9 @@
 | `browser.wait` | `text?`, `timeoutMs?`, `pageId?` | `wait` | 无 text 时等待 load 完成，返回 `{found}` |
 | `browser.tabs` | `action: list/activate/close`, `pageId?` | tabs API | list 返回数组；activate/close 返回状态 |
 
-## 尚未包含（后续 U135767）
+## 浏览器页面与入口
 
-- 输入区地球图标、全屏浏览器页面、专属实时流/接管/文件/剪贴板传输，以及把宿主 `BrowserHost` 直接依赖迁出。
-- 清单当前只有工具（`entries: []`）；接入包页面和宿主桥完成后追加 `composer` 入口并重新构建包。
+- 清单包含 `composer` 入口 `browser`，页面 `ui/browser.html` 标记 `bridge: browser-session`；宿主用 `PluginSandbox` 的不透明来源 iframe 渲染，不向页面暴露网关或 Mobile 凭据。入口图标由宿主按 `browser` 插件映射为地球图标。
+- 页面通过宿主 `MessageChannel` 接收 `state`（标签/活动页/控制者）、`frame`（实时 JPEG 帧）、`fields`（IME 字段几何）、`choose`（文件选择票据）等；发送受限的 `browser-command` 名单（接管/交还、输入、地址栏、标签、历史、文件上传、复制）。宿主负责 `browser-subscribe`/`browser-unsubscribe` 和 `pi-browser-fields`/`pi-browser-choose` 转发，剪贴板读取在宿主页面完成。
+- 完整页面含标签栏、地址栏/新建、接管、前进后退刷新、帧手势/键盘、右键宿主菜单、文件选择提示与上传；下载仍由既有 `browser-transfer` 流回控制连接。当前后端仍走 Mobile 旧 BrowserHost 回退（下一子任务切换独立网关）。
+- `npm run build:aldera` 生成包含清单与页面的 `aldera/browser.plugin.json`；`npm run test:aldera-bundle` 校验新旧一致。

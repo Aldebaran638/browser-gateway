@@ -4,7 +4,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 const root = path.resolve(import.meta.dirname, "..");
 const manifest = readFileSync(path.join(root, "aldera/plugin.json"), "utf8");
-const bytes = Buffer.from(JSON.stringify([["plugin.json", manifest]]));
+const files = [["plugin.json", manifest]];
+for (const entry of JSON.parse(manifest).entries ?? []) files.push([entry.page, readFileSync(path.join(root, "aldera", entry.page), "utf8")]);
+const bytes = Buffer.from(JSON.stringify(files));
 const out = path.join(root, "aldera/browser.plugin.json");
 const check = process.argv.includes("--check");
 if (check) {

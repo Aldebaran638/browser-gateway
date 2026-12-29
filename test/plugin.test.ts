@@ -121,7 +121,9 @@ test("Aldera 接入包清单与构建产物可核对", async () => {
 	assert.equal(manifest.service.health, "/healthz");
 	assert.deepEqual(manifest.tools.map((t: any) => t.id), ["open", "snapshot", "screenshot", "click", "fill", "press", "scroll", "wait", "tabs"]);
 	assert.equal(manifest.permissions.includes("network:request"), true);
+	assert.deepEqual(manifest.entries, [{ id: "browser", title: "浏览器", slot: "composer", page: "ui/browser.html", bridge: "browser-session", permissions: ["network:request"] }]);
 	const bundle = JSON.parse(readFileSync(path.join(root, "aldera/browser.plugin.json"), "utf8"));
-	assert.ok(Array.isArray(bundle) && bundle.length === 1 && bundle[0][0] === "plugin.json");
+	assert.ok(Array.isArray(bundle) && bundle.length === 2 && bundle[0][0] === "plugin.json" && bundle[1][0] === "ui/browser.html");
 	assert.deepEqual(JSON.parse(bundle[0][1]), manifest);
+	assert.ok(String(bundle[1][1]).includes("aldera:page:v1"));
 });
