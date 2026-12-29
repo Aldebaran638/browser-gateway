@@ -28,3 +28,4 @@
 1. 管理页与插件页的 IME 字段几何/触屏长按菜单/双击放大，以及 Edge 账号无 opener 弹窗在配置页接管时的自动绑定，继续按原交互对照补齐。
 2. 接入包适配 9 个浏览器工具名称与参数、`rN`/`@eN` 引用映射与权限；使用 `docs/api.md` 的人工接管 API 与 `file_chooser` 流事件接入完整页面，之后才能迁出主程序实现。
 3. 人工接管操作已通过隔离集成测试（导航、标签、历史、选区复制、上传、下载、日志不含内容）和管理页 UI 烟雾（地址栏、历史按钮、右键菜单、人工新建/关闭标签）。
+4. 宿主旧 `BrowserPanel`/`BrowserUpload`/`#btn-browser` 已移除，输入区入口改由接入包 `composer` 页面桥提供；服务端 facade 在插件连接时使用网关适配器，插件不可用时保留本地回退（待用户体验与 profile 迁移确认后移除，见 `uploads/browser-audit/11-deprecation-boundary.md`）。
