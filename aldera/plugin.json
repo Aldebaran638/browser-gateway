@@ -1,0 +1,101 @@
+{
+  "id": "browser",
+  "publisher": "aldebaran",
+  "name": "浏览器",
+  "version": "1.0.0",
+  "protocol": {
+    "min": 1,
+    "max": 1
+  },
+  "dependencies": [],
+  "service": {
+    "kind": "service",
+    "mode": "external",
+    "transport": "http",
+    "runtime": "remote",
+    "realtime": true,
+    "credentialRef": "gateway-token",
+    "health": "/healthz"
+  },
+  "data": {
+    "version": 1
+  },
+  "permissions": [
+    "network:request"
+  ],
+  "entries": [],
+  "tools": [
+    {
+      "id": "open",
+      "description": "Open a URL in this session; new tab without pageId, else navigate it.",
+      "effect": "write",
+      "permissions": [
+        "network:request"
+      ]
+    },
+    {
+      "id": "snapshot",
+      "description": "Read page title, URL, snapshot and elements with refs r1, r2 ...",
+      "effect": "read",
+      "permissions": [
+        "network:request"
+      ]
+    },
+    {
+      "id": "screenshot",
+      "description": "JPEG screenshot of this session's page.",
+      "effect": "read",
+      "permissions": [
+        "network:request"
+      ]
+    },
+    {
+      "id": "click",
+      "description": "Click an element ref from the latest snapshot; return snapshot.",
+      "effect": "write",
+      "permissions": [
+        "network:request"
+      ]
+    },
+    {
+      "id": "fill",
+      "description": "Replace text of an input ref, then return a fresh snapshot.",
+      "effect": "write",
+      "permissions": [
+        "network:request"
+      ]
+    },
+    {
+      "id": "press",
+      "description": "Press a key on the page, then return a fresh snapshot.",
+      "effect": "write",
+      "permissions": [
+        "network:request"
+      ]
+    },
+    {
+      "id": "scroll",
+      "description": "Scroll the page up or down by pixels (default 600).",
+      "effect": "write",
+      "permissions": [
+        "network:request"
+      ]
+    },
+    {
+      "id": "wait",
+      "description": "Wait until page text appears or loading completes.",
+      "effect": "read",
+      "permissions": [
+        "network:request"
+      ]
+    },
+    {
+      "id": "tabs",
+      "description": "List this session's tabs, or activate/close one by pageId.",
+      "effect": "write",
+      "permissions": [
+        "network:request"
+      ]
+    }
+  ]
+}

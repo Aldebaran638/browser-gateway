@@ -98,3 +98,7 @@ npm test
 - agent-browser 的 `download` 命令在 `--cdp` 模式下不可用，网关通过自身 CDP 连接为每个标签设置下载目录并捕获文件，再通过鉴权后的 API 提供下载。
 - Chrome 对后台标签会节流渲染，网关会把每个会话的活动标签设为 `live`，保证后台会话的截图与实时画面仍能刷新。
 - Chrome 对 `localStorage` 等存储采用批量落盘，进程被强杀（SIGKILL）可能丢失最后几秒的写入；正常优雅关闭（服务重启、受控重启浏览器）会完整刷盘。
+
+## Aldera 插件桥
+
+网关提供 `POST /invoke`（Bearer 鉴权）与 `aldera/plugin.json` 接入包清单，按 Aldera 会话映射独立网关会话并兼容九个 `browser.*` 工具；详见 [docs/plugin-bridge.md](docs/plugin-bridge.md)。

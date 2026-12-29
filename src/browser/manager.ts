@@ -811,6 +811,15 @@ export class SessionManager {
 
 	// ---------------------------------------------------------------- sessions
 
+	/** Stable gateway session for one Aldera plugin session; never shares tabs across principals. */
+	pluginSessionFor(principal: string): string {
+		const existing = this.db.getPluginSession(principal);
+		if (existing && this.db.getSession(existing)) return existing;
+		const created = this.createSession({ label: `plugin:${principal.slice(0, 40)}` });
+		this.db.setPluginSession(principal, created.id);
+		return created.id;
+	}
+
 	createSession(input: { label?: unknown } = {}): SessionView {
 		const id = `s_${randomBytes(5).toString("hex")}`;
 		const labelRaw = typeof input.label === "string" ? input.label.replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 80) : "";

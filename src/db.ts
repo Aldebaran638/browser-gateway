@@ -130,6 +130,11 @@ export class Db {
 				size INTEGER NOT NULL,
 				created_at INTEGER NOT NULL
 			);
+			CREATE TABLE IF NOT EXISTS plugin_sessions (
+				principal TEXT PRIMARY KEY,
+				session_id TEXT NOT NULL,
+				created_at INTEGER NOT NULL
+			);
 		`);
 	}
 
@@ -254,6 +259,16 @@ export class Db {
 
 	deleteDownload(id: string) {
 		this.db.prepare("DELETE FROM downloads WHERE id = ?").run(id);
+	}
+
+	getPluginSession(principal: string): string | undefined {
+		const row = this.db.prepare("SELECT session_id FROM plugin_sessions WHERE principal = ?").get(principal) as { session_id: string } | undefined;
+		return row?.session_id;
+	}
+
+	setPluginSession(principal: string, sessionId: string) {
+		this.db.prepare("INSERT INTO plugin_sessions(principal, session_id, created_at) VALUES (?, ?, ?) ON CONFLICT(principal) DO UPDATE SET session_id = excluded.session_id, created_at = excluded.created_at")
+			.run(principal, sessionId, Date.now());
 	}
 
 	insertUpload(row: UploadRow) {

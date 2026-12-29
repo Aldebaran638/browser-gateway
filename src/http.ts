@@ -10,6 +10,7 @@ import type { StreamManager } from "./browser/streams.ts";
 import type { ChromiumManager } from "./browser/chromium.ts";
 import { GatewayError, invalidRequest, notFound } from "./errors.ts";
 import { safeText } from "./sanitize.ts";
+import { createPluginBridge } from "./plugin.ts";
 
 const MIME: Record<string, string> = {
 	".html": "text/html; charset=utf-8",
@@ -114,6 +115,7 @@ export function createHttpHandler(deps: HttpDeps): (req: http.IncomingMessage, r
 	const { config, manager, streams, chromium } = deps;
 	const webDir = path.join(config.rootDir, "web");
 	const routes: Route[] = [];
+	const pluginBridge = createPluginBridge(manager);
 
 	const route = (method: string, pattern: string, handler: RouteHandler, skipAuth = false) => {
 		routes.push(compile(method, pattern, handler, skipAuth));
@@ -124,6 +126,11 @@ export function createHttpHandler(deps: HttpDeps): (req: http.IncomingMessage, r
 		const info = chromium.getInfo();
 		return { __status: info.running ? 200 : 503, ok: info.running, browser: { running: info.running, version: info.version }, uptimeSeconds: Math.round((Date.now() - deps.startedAt) / 1000) };
 	}, true);
+
+	route("POST", "/invoke", async (ctx) => {
+		const body = await ctx.body();
+		return pluginBridge(body);
+	});
 
 	// ---- overview / config / resources / logs ----
 	route("GET", "/api/v1/overview", () => ({ ...manager.overview(), streams: streams.stats(), startedAt: deps.startedAt }));
@@ -352,7 +359,7 @@ export function createHttpHandler(deps: HttpDeps): (req: http.IncomingMessage, r
 			sendJson(res, 400, { error: { code: "invalid_request", message: "无效请求" } });
 			return;
 		}
-		if (!url.pathname.startsWith("/api/") && url.pathname !== "/healthz") {
+		if (!url.pathname.startsWith("/api/") && url.pathname !== "/healthz" && url.pathname !== "/invoke") {
 			await serveStatic(req, res, url.pathname, webDir);
 			return;
 		}
