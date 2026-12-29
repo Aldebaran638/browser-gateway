@@ -7,7 +7,7 @@
 - 可选：中文字体（`fonts-wqy-zenhei` / `fonts-noto-cjk`），容器镜像已内置，用于页面截图与文本渲染。
 - 运行依赖仅 `agent-browser@0.45.1`、`ws`；`agent-browser` 自带 Rust 原生二进制（Linux x64 等）。
 
-浏览器查找顺序：`CHROME_BIN` 环境变量 → `~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome` → `/usr/bin/chromium`、`/usr/bin/chromium-browser`、`/usr/bin/google-chrome` 等。
+浏览器查找顺序：`CHROME_BIN` 环境变量 → `~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome` → `/usr/bin/chromium`、`/usr/bin/chromium-browser`、`/usr/bin/google-chrome` 等 → Edge（`~/.local/opt/microsoft-edge/msedge/msedge` 与系统包路径）。使用 Edge 且存在 `/usr/bin/xvfb-run` 时网关会以私有 Xvfb 真实窗口启动，以便 Edge 账号设置/登录页面工作；可用 `overview.browser.engine` 和 `headless` 核对实际状态。
 
 ## 2. 环境变量
 

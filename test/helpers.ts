@@ -55,6 +55,7 @@ export async function startMockSite(): Promise<MockSite> {
 			body: page("Second Page", `<h1>第二页</h1><a id="home" href="/login">去登录</a><a id="dl-page" href="/download">下载页</a>`),
 		}),
 		"/nav1": () => ({ type: "text/html; charset=utf-8", body: page("Nav One", `<h1>导航一</h1><a id="to2" href="/nav2">下一页</a>`) }),
+		"/popup": () => ({ type: "text/html; charset=utf-8", body: page("Popup", `<h1>弹窗</h1><a id="open-popup" href="/second" target="_blank">打开第二页</a>`) }),
 		"/nav2": () => ({ type: "text/html; charset=utf-8", body: page("Nav Two", `<h1>导航二</h1><a id="back1" href="/nav1">上一页</a>`) }),
 		"/anim": () => ({
 			type: "text/html; charset=utf-8",

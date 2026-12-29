@@ -80,6 +80,7 @@ export class SessionManager {
 	private recoverPromise?: Promise<void>;
 	private trimTimer?: NodeJS.Timeout;
 	private logHandler?: (row: LogRow) => void;
+	private popupsReady = false;
 
 	constructor(
 		private readonly config: Config,
@@ -97,6 +98,9 @@ export class SessionManager {
 			this.resetAllBrowserCaches();
 			this.reconciledPort = 0;
 		});
+		this.chromium.on("targetCreated", (info: any) => this.onTargetCreated(info));
+		this.chromium.on("targetInfoChanged", (info: any) => this.onTargetInfoChanged(info));
+		this.chromium.on("targetDestroyed", (info: any) => this.onTargetDestroyed(info));
 	}
 
 	onLog(cb: (row: LogRow) => void) {
@@ -105,6 +109,7 @@ export class SessionManager {
 
 	async start() {
 		await this.ensureRecovered();
+		this.popupsReady = true;
 		this.trimTimer = setInterval(() => {
 			try { this.db.trimLogs(this.config.settingsValue.logRetentionDays); } catch { /* ignore */ }
 		}, 6 * 3600 * 1000);
@@ -117,6 +122,73 @@ export class SessionManager {
 
 	get settings(): GatewaySettings {
 		return this.config.settingsValue;
+	}
+
+	// ---------------------------------------------------------------- popups
+
+	/** A page opened by an owned tab belongs to that tab's session and becomes a tracked tab. */
+	private onTargetCreated(info: any): void {
+		if (!this.popupsReady || !info || info.type !== "page" || !info.openerId || !info.targetId) return;
+		const opener = this.db.findTabByTarget(String(info.openerId));
+		if (!opener || this.db.findTabByTarget(String(info.targetId))) return;
+		const sessionId = opener.session_id;
+		void this.queue(sessionId, async () => {
+			if (this.db.findTabByTarget(String(info.targetId))) return;
+			const tabs = this.db.listTabs(sessionId);
+			const now = Date.now();
+			const id = `t_${randomBytes(5).toString("hex")}`;
+			const position = tabs.reduce((max, tab) => Math.max(max, tab.position), -1) + 1;
+			for (const tab of tabs) if (tab.active) this.db.updateTab(tab.id, { active: 0, updated_at: now });
+			this.db.insertTab({
+				id,
+				session_id: sessionId,
+				target_id: String(info.targetId),
+				url: String(info.url ?? "about:blank"),
+				title: String(info.title ?? ""),
+				position,
+				active: 1,
+				created_at: now,
+				updated_at: now,
+			});
+			this.db.updateSession(sessionId, { active_tab_id: id, updated_at: now });
+			this.record({ sessionId, action: "tab.popup", tabId: id, url: String(info.url ?? "about:blank"), ok: true });
+			await this.applyEmulationToTab(String(info.targetId)).catch(() => undefined);
+			const session = this.mustSession(sessionId);
+			const ab = this.abFor(session);
+			const bound = await ab.run(["tab", String(info.targetId)], { timeoutMs: this.cmdTimeout }).catch(() => undefined);
+			if (bound?.ok) await this.syncKeepLive(sessionId, ab, String(info.targetId)).catch(() => undefined);
+		}).catch(() => undefined);
+	}
+
+	private onTargetInfoChanged(info: any): void {
+		if (!info?.targetId || !info.url) return;
+		const tab = this.db.findTabByTarget(String(info.targetId));
+		if (!tab) return;
+		const url = String(info.url);
+		const title = String(info.title ?? tab.title);
+		if (url === tab.url && title === tab.title) return;
+		this.db.updateTab(tab.id, { url, title, updated_at: Date.now() });
+	}
+
+	private onTargetDestroyed(info: any): void {
+		const targetId = typeof info?.targetId === "string" ? info.targetId : "";
+		if (!targetId) return;
+		const tab = this.db.findTabByTarget(targetId);
+		if (!tab) return;
+		const sessionId = tab.session_id;
+		void this.queue(sessionId, async () => {
+			const fresh = this.db.getTab(tab.id);
+			if (!fresh) return;
+			this.db.deleteTab(fresh.id);
+			const rest = this.db.listTabs(sessionId);
+			const now = Date.now();
+			if (fresh.active === 1 || this.mustSession(sessionId).active_tab_id === fresh.id) {
+				const next = rest.find((item) => item.position > fresh.position) ?? rest[rest.length - 1];
+				for (const item of rest) this.db.updateTab(item.id, { active: item.id === next?.id ? 1 : 0, updated_at: now });
+				this.db.updateSession(sessionId, { active_tab_id: next?.id ?? null, updated_at: now });
+			}
+			this.activeLiveTargets.delete(sessionId);
+		}).catch(() => undefined);
 	}
 
 	// ---------------------------------------------------------------- utilities

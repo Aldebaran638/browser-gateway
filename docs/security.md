@@ -74,7 +74,9 @@
 
 ## 8. 浏览器进程与数据隔离
 
-- 网关只启动和管理自己 profile 目录（`DATA_DIR/chromium-profile`）的 Chromium，**不会连接或修改现有生产浏览器**（既不读取 `~/.pi-mobile/browser/profile`，也不 attach 其他调试端口）。
+- 网关只启动和管理自己 profile 目录（`DATA_DIR/chromium-profile`）的 Chromium/Edge，**不会连接或修改现有生产浏览器**（既不读取 `~/.pi-mobile/browser/profile`，也不 attach 其他调试端口）。
+- 选择 Edge 且存在 `xvfb-run` 时使用私有 Xvfb 真实窗口（`HEADLESS` 显示为 false）；Microsoft 登录域名会注入 WebAuthn 降级脚本，避免无平台认证器的 Linux Edge 卡在通行密钥提示。
+- 页面弹窗仅当其 opener 属于某个会话的已登记标签时才登记到同一会话；无 opener 的孤儿页面仍按孤儿清理，跨会话不可见。
 - Chromium 以 `--headless=new`、`--remote-debugging-address=127.0.0.1`、`--remote-debugging-port=0`（随机端口）、`--password-store=basic` 启动；容器/受控环境使用 `--no-sandbox`（如宿主机支持用户命名空间可自行评估）。
 - 所有会话共享同一 profile 的 Cookie/LocalStorage（需求要求的登录共享）；会话隔离作用于标签页与操作集合，而不是 Cookie 隔离。
 - 清理与退出：优雅关闭会关闭会话 daemon 并 `Browser.close` 落盘；崩溃自动重启；服务重启恢复会话标签与视口。

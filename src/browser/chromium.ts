@@ -21,8 +21,17 @@ export interface BrowserPublicInfo {
 	restarts: number;
 	adopted: boolean;
 	headless: boolean;
+	engine: "edge" | "chromium";
 	profile: string;
 }
+
+export const LOGIN_HELP_SCRIPT = `(() => {
+  try {
+    if (!/(^|\\.)(login\\.live\\.com|login\\.microsoftonline\\.com|login\\.microsoft\\.com|account\\.live\\.com)$/.test(location.hostname)) return;
+    try { Object.defineProperty(window, "PublicKeyCredential", { value: undefined, configurable: true }); } catch {}
+    try { Object.defineProperty(navigator, "credentials", { get() { return undefined; }, configurable: true }); } catch {}
+  } catch {}
+})();`;
 
 interface TargetInfo {
 	targetId: string;
@@ -48,6 +57,8 @@ export class ChromiumManager extends EventEmitter {
 	private relaunchScheduled = false;
 	private restartedPending = false;
 	private readonly downloadSessions = new Map<string, string>();
+	private readonly loginScripted = new Set<string>();
+	private usesXvfb = false;
 
 	constructor(private readonly config: Config, private readonly guard: GuardProxy) {
 		super();
@@ -74,7 +85,8 @@ export class ChromiumManager extends EventEmitter {
 			uptimeMs: this.startedAt && this.running ? Date.now() - this.startedAt : 0,
 			restarts: this.restarts,
 			adopted: this.adopted,
-			headless: this.config.headless,
+			headless: this.config.headless && !this.usesXvfb,
+			engine: /msedge/i.test(path.basename(this.config.chromeBin)) ? "edge" : "chromium",
 			profile: this.config.profileDir,
 		};
 	}
@@ -165,8 +177,11 @@ export class ChromiumManager extends EventEmitter {
 		const portFile = path.join(this.config.profileDir, "DevToolsActivePort");
 		try { rmSync(portFile, { force: true }); } catch { /* ignore */ }
 		const vp = this.config.settingsValue.viewport;
+		const isEdge = /msedge/i.test(path.basename(this.config.chromeBin));
+		const xvfb = isEdge && existsSync("/usr/bin/xvfb-run");
+		this.usesXvfb = xvfb;
 		const args = [
-			...(this.config.headless ? ["--headless=new"] : []),
+			...(this.config.headless && !xvfb ? ["--headless=new"] : []),
 			"--no-sandbox",
 			"--disable-gpu",
 			"--disable-dev-shm-usage",
@@ -184,7 +199,7 @@ export class ChromiumManager extends EventEmitter {
 			"--proxy-bypass-list=<-loopback>",
 			"about:blank",
 		];
-		const child = spawn(this.config.chromeBin, args, { stdio: ["ignore", "ignore", "ignore"] });
+		const child = spawn(xvfb ? "/usr/bin/xvfb-run" : this.config.chromeBin, xvfb ? ["-a", this.config.chromeBin, ...args] : args, { stdio: ["ignore", "ignore", "ignore"] });
 		this.child = child;
 		let exited = false;
 		child.once("exit", () => {
@@ -227,6 +242,8 @@ export class ChromiumManager extends EventEmitter {
 	private attachClient(client: CdpClient, port: number, version: string, adopted: boolean) {
 		const previous = this.cdpClient;
 		this.cdpClient = client;
+		this.downloadSessions.clear();
+		this.loginScripted.clear();
 		if (previous && previous !== client) previous.close();
 		this.cdpPort = port;
 		this.version = version;
@@ -235,6 +252,10 @@ export class ChromiumManager extends EventEmitter {
 		this.healthFailures = 0;
 		this.downloadSessions.clear();
 		this.guard.blockPort(port);
+		client.on("Target.targetCreated", (params: any) => this.emit("targetCreated", params?.targetInfo));
+		client.on("Target.targetInfoChanged", (params: any) => this.emit("targetInfoChanged", params?.targetInfo));
+		client.on("Target.targetDestroyed", (params: any) => this.emit("targetDestroyed", params));
+		client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
 		client.onClose(() => {
 			if (this.cdpClient !== client) return;
 			this.cdpClient = undefined;
@@ -285,10 +306,13 @@ export class ChromiumManager extends EventEmitter {
 		if (!this.cdpClient) return 0;
 		try {
 			const { targetInfos } = await this.cdpClient.send<{ targetInfos: TargetInfo[] }>("Target.getTargets");
+			const pages = (targetInfos ?? []).filter((t) => t.type === "page");
+			const hasOwned = pages.some((t) => ownedTargetIds.has(t.targetId));
 			let closed = 0;
-			for (const t of targetInfos ?? []) {
-				if (t.type !== "page") continue;
+			for (const t of pages) {
 				if (ownedTargetIds.has(t.targetId)) continue;
+				// Non-headless Edge exits when its last window closes; keep one blank page when no owned tab exists.
+				if (!hasOwned && pages.length - closed <= 1) break;
 				await this.cdpClient.send("Target.closeTarget", { targetId: t.targetId }).catch(() => {});
 				closed++;
 			}
@@ -330,6 +354,10 @@ export class ChromiumManager extends EventEmitter {
 		const sessionId = await this.attachTabSession(targetId);
 		if (!sessionId) return false;
 		try {
+			if (!this.loginScripted.has(sessionId)) {
+				await client.send("Page.addScriptToEvaluateOnNewDocument", { source: LOGIN_HELP_SCRIPT }, sessionId).catch(() => undefined);
+				this.loginScripted.add(sessionId);
+			}
 			await client.send("Emulation.setUserAgentOverride", {
 				userAgent: emu.userAgent,
 				platform: emu.mobile ? "Android" : "Linux x86_64",

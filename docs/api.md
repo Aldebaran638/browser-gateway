@@ -137,7 +137,7 @@ Token 来源：环境变量 `GATEWAY_TOKEN` 优先；未设置时首次启动自
 
 ### `GET /api/v1/sessions/:id/tabs`
 
-返回该会话拥有的标签页（只返回本会话的；其他会话的标签永不暴露，URL 已脱敏）：
+返回该会话拥有的标签页（只返回本会话的；其他会话的标签永不暴露，URL 已脱敏）。由本会话标签打开的弹窗/`target=_blank` 页面会在数秒内自动登记到本会话并成为活动标签：
 
 ```json
 { "tabs": [ { "id": "t_1a2b3c4d5e", "url": "https://example.com/", "title": "Example", "active": true, "createdAt": 1760000000000, "updatedAt": 1760000000000 } ] }

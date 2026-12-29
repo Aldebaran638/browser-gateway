@@ -86,7 +86,7 @@ export function normalizeSettings(input: unknown, base: GatewaySettings = DEFAUL
 	};
 }
 
-/** Locate a Chromium/Chrome binary: env override, Playwright cache, then system paths. */
+/** Locate a Chromium/Edge binary: env override, Playwright/system Chromium, then host Edge. */
 export function findChrome(): string | undefined {
 	const candidates: string[] = [];
 	if (process.env.CHROME_BIN) candidates.push(process.env.CHROME_BIN);
@@ -107,6 +107,10 @@ export function findChrome(): string | undefined {
 		"/usr/bin/google-chrome",
 		"/usr/bin/google-chrome-stable",
 		"/snap/bin/chromium",
+		path.join(homedir(), ".local/opt/microsoft-edge/msedge/msedge"),
+		"/opt/microsoft/msedge/msedge",
+		"/usr/bin/microsoft-edge-stable",
+		"/usr/bin/microsoft-edge",
 	);
 	return candidates.find((p) => existsSync(p));
 }

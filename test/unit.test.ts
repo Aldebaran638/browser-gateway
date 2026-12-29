@@ -4,6 +4,7 @@ import { redactText, sanitizeUrl, scrubUrls, safeText } from "../src/sanitize.ts
 import { ControllerRegistry } from "../src/browser/controller.ts";
 import { normalizeSettings, DEFAULT_SETTINGS } from "../src/config.ts";
 import { GatewayError } from "../src/errors.ts";
+import { LOGIN_HELP_SCRIPT } from "../src/browser/chromium.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -31,6 +32,13 @@ test("redactText 脱敏常见凭据形态", () => {
 	assert.ok(!scrubbed.includes("secretvalue"));
 	const limited = safeText("x".repeat(1000), 50);
 	assert.ok(limited.length < 100);
+});
+
+test("Edge login helper removes platform passkey prompts only on Microsoft sign-in hosts", () => {
+	assert.match(LOGIN_HELP_SCRIPT, /login\\.live\\.com/);
+	assert.match(LOGIN_HELP_SCRIPT, /PublicKeyCredential/);
+	assert.match(LOGIN_HELP_SCRIPT, /navigator.*credentials/s);
+	assert.ok(LOGIN_HELP_SCRIPT.length < 1200);
 });
 
 test("normalizeSettings 限制范围并保留默认值", () => {

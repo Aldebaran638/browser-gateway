@@ -22,7 +22,7 @@
 
 ## 快速开始（宿主机）
 
-环境要求：Node.js ≥ 22.13、Linux 上可用的 Chromium/Chrome（可用 `CHROME_BIN` 指定，或使用 Playwright 缓存中的 `chromium-*`）。
+环境要求：Node.js ≥ 22.13、Linux 上可用的 Chromium/Chrome 或 Microsoft Edge（`CHROME_BIN` 指定；自动探测 Playwright Chromium 与系统 Chromium，找不到时回退到 Edge；Edge 有 Xvfb 时用私有 Xvfb 真实窗口并注入 Microsoft 登录 WebAuthn 退路）。
 
 ```bash
 npm install

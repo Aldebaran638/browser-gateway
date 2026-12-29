@@ -227,6 +227,35 @@ test("单会话多标签：新建、切换、关闭、定向导航", { timeout: 
 	await gw.api("DELETE", S(sid));
 });
 
+test("弹窗自动归属发起会话并持久化，其他会话不可见", { timeout: 180000 }, async () => {
+	const a = await gw.api("POST", "/api/v1/sessions", { label: "popup-owner" });
+	const b = await gw.api("POST", "/api/v1/sessions", { label: "popup-other" });
+	const owner = a.body.session.id;
+	const other = b.body.session.id;
+	assert.equal((await gw.api("POST", `${S(owner)}/open`, { url: `${site.base}/popup` })).status, 200);
+	const snap = await gw.api("POST", `${S(owner)}/snapshot`, {});
+	const link = findRef(snap.body, "link", "打开第二页");
+	assert.equal((await gw.api("POST", `${S(owner)}/click`, { ref: link })).status, 200);
+	let tabs: any[] = [];
+	for (let i = 0; i < 80; i++) {
+		tabs = (await gw.api("GET", `${S(owner)}/tabs`)).body.tabs ?? [];
+		if (tabs.some((tab) => tab.url.endsWith("/second"))) break;
+		await sleep(150);
+	}
+	assert.equal(tabs.length, 2, JSON.stringify(tabs));
+	assert.ok(tabs.some((tab) => tab.url.endsWith("/second")), JSON.stringify(tabs));
+	assert.equal(tabs.filter((tab) => tab.active).length, 1);
+	const otherTabs = (await gw.api("GET", `${S(other)}/tabs`)).body.tabs;
+	assert.equal(otherTabs.length, 0);
+	const first = tabs.find((tab) => tab.url.endsWith("/popup"));
+	assert.equal((await gw.api("POST", `${S(owner)}/tabs/${first.id}/activate`, {})).status, 200);
+	const closed = await gw.api("DELETE", `${S(owner)}/tabs/${tabs.find((tab) => tab.url.endsWith("/second")).id}`);
+	assert.equal(closed.status, 200);
+	assert.equal(closed.body.tabs.length, 1);
+	await gw.api("DELETE", S(owner));
+	await gw.api("DELETE", S(other));
+});
+
 test("文件上传与下载", { timeout: 180000 }, async () => {
 	const sid = (await gw.api("POST", "/api/v1/sessions", { label: "files" })).body.session.id;
 
