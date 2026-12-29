@@ -365,6 +365,10 @@ export class StreamBridge {
 		this.broadcast({ type: "controller", state: this.controller.state(this.sessionId) });
 	}
 
+	broadcastFileChooser(sessionId: string, event: { tabId: string; backendNodeId: number }) {
+		if (sessionId === this.sessionId) this.broadcast({ type: "file_chooser", ...event });
+	}
+
 	private closeUpstream() {
 		if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = undefined; }
 		const ws = this.upstream;
@@ -466,6 +470,10 @@ export class StreamManager {
 
 	broadcastController(sessionId: string) {
 		this.bridges.get(sessionId)?.broadcastController();
+	}
+
+	broadcastFileChooser(sessionId: string, event: { tabId: string; backendNodeId: number }) {
+		this.bridges.get(sessionId)?.broadcastFileChooser(sessionId, event);
 	}
 
 	dropSession(sessionId: string) {

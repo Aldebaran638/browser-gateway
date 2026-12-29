@@ -80,6 +80,8 @@ export class SessionManager {
 	private recoverPromise?: Promise<void>;
 	private trimTimer?: NodeJS.Timeout;
 	private logHandler?: (row: LogRow) => void;
+	private fileChooserHandler?: (sessionId: string, event: { tabId: string; backendNodeId: number }) => void;
+	private readonly pendingChoosers = new Map<string, { tabId: string; targetId: string; backendNodeId: number; at: number }>();
 	private popupsReady = false;
 
 	constructor(
@@ -101,10 +103,27 @@ export class SessionManager {
 		this.chromium.on("targetCreated", (info: any) => this.onTargetCreated(info));
 		this.chromium.on("targetInfoChanged", (info: any) => this.onTargetInfoChanged(info));
 		this.chromium.on("targetDestroyed", (info: any) => this.onTargetDestroyed(info));
+		this.chromium.on("fileChooser", (info: any) => this.onFileChooser(info));
 	}
 
 	onLog(cb: (row: LogRow) => void) {
 		this.logHandler = cb;
+	}
+
+	setFileChooserHandler(cb: (sessionId: string, event: { tabId: string; backendNodeId: number }) => void) {
+		this.fileChooserHandler = cb;
+	}
+
+	private onFileChooser(info: any): void {
+		const targetId = typeof info?.targetId === "string" ? info.targetId : "";
+		const backendNodeId = Number(info?.backendNodeId);
+		if (!targetId || !Number.isInteger(backendNodeId)) return;
+		const tab = this.db.findTabByTarget(targetId);
+		if (!tab) return;
+		const event = { tabId: tab.id, backendNodeId };
+		this.pendingChoosers.set(tab.session_id, { ...event, targetId, at: Date.now() });
+		this.record({ sessionId: tab.session_id, action: "human.file_chooser", tabId: tab.id, ok: true });
+		this.fileChooserHandler?.(tab.session_id, event);
 	}
 
 	async start() {
@@ -153,6 +172,11 @@ export class SessionManager {
 			this.db.updateSession(sessionId, { active_tab_id: id, updated_at: now });
 			this.record({ sessionId, action: "tab.popup", tabId: id, url: String(info.url ?? "about:blank"), ok: true });
 			await this.applyEmulationToTab(String(info.targetId)).catch(() => undefined);
+			if (this.controller.isHuman(sessionId)) {
+				const dir = path.join(this.config.downloadsDir, sessionId, "manual");
+				mkdirSync(dir, { recursive: true, mode: 0o700 });
+				await this.chromium.setTabDownloadDir(String(info.targetId), dir).catch(() => undefined);
+			}
 			const session = this.mustSession(sessionId);
 			const ab = this.abFor(session);
 			const bound = await ab.run(["tab", String(info.targetId)], { timeoutMs: this.cmdTimeout }).catch(() => undefined);
@@ -568,11 +592,12 @@ export class SessionManager {
 	// ---------------------------------------------------------------- URL + input validation
 
 	/** Normalize and validate a navigation URL. Only http/https/about:blank, never internal endpoints. */
-	validateUrl(input: unknown): string {
+	validateUrl(input: unknown, allowInternal = false): string {
 		let raw = typeof input === "string" ? input.trim() : "";
 		if (!raw) throw invalidRequest("网址不能为空");
 		if (raw.length > 4096) throw invalidRequest("网址过长");
 		if (raw === "about:blank") return raw;
+		if (allowInternal && raw === "edge://settings/profiles") return raw;
 		if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) raw = `https://${raw}`;
 		let u: URL;
 		try {
@@ -697,23 +722,31 @@ export class SessionManager {
 		return key;
 	}
 
-	// ---------------------------------------------------------------- AI operation wrapper
+	// ---------------------------------------------------------------- operation wrappers
 
-	private async aiOperation<T>(
+	private async operation<T>(
 		sessionId: string,
 		action: string,
 		meta: { tabId?: string; url?: string; detail?: string },
 		fn: (ctx: { ab: AgentBrowser; active: TabRow | null }) => Promise<T>,
+		humanToken?: string,
 	): Promise<T> {
 		this.mustSession(sessionId);
-		this.controller.assertAi(sessionId);
+		const assertAccess = () => {
+			if (humanToken !== undefined) {
+				if (!this.controller.verifyToken(sessionId, humanToken)) throw forbidden("not_controller", "不是当前会话的控制者");
+			} else {
+				this.controller.assertAi(sessionId);
+			}
+		};
+		assertAccess();
 		await this.ensureRecovered();
 		return this.queue(sessionId, async () => {
 			const started = Date.now();
 			let tabId: string | null = meta.tabId ?? null;
 			let url: string | null = meta.url ? sanitizeUrl(meta.url) : null;
 			try {
-				this.controller.assertAi(sessionId);
+				assertAccess();
 				const baseCtx = await this.reconcileLocked(sessionId);
 				const ctx = await this.ensureBoundLocked(sessionId, baseCtx.ab, baseCtx.active, meta.tabId);
 				let result: T;
@@ -749,6 +782,15 @@ export class SessionManager {
 				throw gerr;
 			}
 		});
+	}
+
+	private aiOperation<T>(
+		sessionId: string,
+		action: string,
+		meta: { tabId?: string; url?: string; detail?: string },
+		fn: (ctx: { ab: AgentBrowser; active: TabRow | null }) => Promise<T>,
+	): Promise<T> {
+		return this.operation(sessionId, action, meta, fn);
 	}
 
 	private requireActive(sessionId: string, active: TabRow | null): TabRow {
@@ -876,6 +918,7 @@ export class SessionManager {
 		await this.queue(sessionId, async () => {
 			try { await this.reconcileLocked(sessionId); } catch { /* ignore */ }
 		});
+		this.syncHumanDownloads(sessionId);
 		const view = this.sessionView(this.mustSession(sessionId));
 		return {
 			...view,
@@ -925,6 +968,11 @@ export class SessionManager {
 		});
 		this.db.updateSession(sessionId, { active_tab_id: tabId, updated_at: now });
 		await this.applyEmulationToTab(targetId);
+		if (this.controller.isHuman(sessionId)) {
+			const dir = path.join(this.config.downloadsDir, sessionId, "manual");
+			mkdirSync(dir, { recursive: true, mode: 0o700 });
+			await this.chromium.setTabDownloadDir(targetId, dir).catch(() => undefined);
+		}
 		await this.ensureSessionViewportLocked(sessionId, ab);
 		await this.syncKeepLive(sessionId, ab, targetId);
 		if (url && url !== "about:blank") {
@@ -936,18 +984,18 @@ export class SessionManager {
 		return tabId;
 	}
 
-	async openTab(sessionId: string, url: string): Promise<TabView & { tabs: TabView[] }> {
-		const target = this.validateUrl(url);
-		return this.aiOperation(sessionId, "tab.new", { url: target }, async (ctx) => {
+	async openTab(sessionId: string, url: string, humanToken?: string): Promise<TabView & { tabs: TabView[] }> {
+		const target = this.validateUrl(url, humanToken !== undefined);
+		return this.operation(sessionId, "tab.new", { url: target }, async (ctx) => {
 			const tabId = await this.createTabLocked(sessionId, ctx.ab, target);
 			await this.refreshLocked(sessionId, ctx.ab);
 			return { ...this.tabView(this.db.getTab(tabId)!), tabs: this.db.listTabs(sessionId).map((t) => this.tabView(t)) };
-		});
+		}, humanToken);
 	}
 
-	async navigate(sessionId: string, url: string, tabId?: string): Promise<{ tabId: string; url: string; title: string; tabs: TabView[] }> {
-		const target = this.validateUrl(url);
-		return this.aiOperation(sessionId, "navigate", { tabId, url: target }, async (ctx) => {
+	async navigate(sessionId: string, url: string, tabId?: string, humanToken?: string): Promise<{ tabId: string; url: string; title: string; tabs: TabView[] }> {
+		const target = this.validateUrl(url, humanToken !== undefined);
+		return this.operation(sessionId, "navigate", { tabId, url: target }, async (ctx) => {
 			if (!ctx.active) {
 				const newTabId = await this.createTabLocked(sessionId, ctx.ab, target);
 				ctx.active = this.db.getTab(newTabId)!;
@@ -960,12 +1008,12 @@ export class SessionManager {
 			}
 			const fresh = ctx.active ? this.db.getTab(ctx.active.id) ?? ctx.active : this.db.listTabs(sessionId)[0];
 			return this.pageInfo(sessionId, fresh);
-		});
+		}, humanToken);
 	}
 
-	async closeTab(sessionId: string, tabId: string): Promise<{ tabs: TabView[]; activeTab: TabView | null }> {
+	async closeTab(sessionId: string, tabId: string, humanToken?: string): Promise<{ tabs: TabView[]; activeTab: TabView | null }> {
 		this.mustOwnTab(sessionId, tabId);
-		return this.aiOperation(sessionId, "tab.close", { tabId }, async (ctx) => {
+		return this.operation(sessionId, "tab.close", { tabId }, async (ctx) => {
 			const tab = this.mustOwnTab(sessionId, tabId);
 			const res = await ctx.ab.run(["tab", "close", tab.target_id], { timeoutMs: this.cmdTimeout });
 			if (!res.ok && res.code !== "tab_gone") throw new AbError(res.code ?? "browser_error", res.message ?? "关闭标签页失败");
@@ -987,19 +1035,19 @@ export class SessionManager {
 			const tabs = this.db.listTabs(sessionId);
 			const active = tabs.find((t) => t.id === this.mustSession(sessionId).active_tab_id) ?? tabs[0] ?? null;
 			return { tabs: tabs.map((t) => this.tabView(t)), activeTab: active ? this.tabView(active) : null };
-		});
+		}, humanToken);
 	}
 
-	async activateTab(sessionId: string, tabId: string): Promise<{ activeTab: TabView; tabs: TabView[] }> {
+	async activateTab(sessionId: string, tabId: string, humanToken?: string): Promise<{ activeTab: TabView; tabs: TabView[] }> {
 		this.mustOwnTab(sessionId, tabId);
-		return this.aiOperation(sessionId, "tab.activate", { tabId }, async (ctx) => {
+		return this.operation(sessionId, "tab.activate", { tabId }, async (ctx) => {
 			// reconcileLocked restored the session's persisted active tab; now bind the requested one.
 			const tab = this.mustOwnTab(sessionId, tabId);
 			const bound = await this.bindTabLocked(sessionId, ctx.ab, tab);
 			await this.refreshLocked(sessionId, ctx.ab);
 			const fresh = this.db.getTab(bound.id) ?? bound;
 			return { activeTab: this.tabView(fresh), tabs: this.db.listTabs(sessionId).map((t) => this.tabView(t)) };
-		});
+		}, humanToken);
 	}
 
 	// ---------------------------------------------------------------- page interaction
@@ -1207,8 +1255,8 @@ export class SessionManager {
 		});
 	}
 
-	async history(sessionId: string, action: "back" | "forward" | "reload", tabId?: string): Promise<{ tabId: string; url: string; title: string; tabs: TabView[] }> {
-		return this.aiOperation(sessionId, action, { tabId }, async (ctx) => {
+	async history(sessionId: string, action: "back" | "forward" | "reload", tabId?: string, humanToken?: string): Promise<{ tabId: string; url: string; title: string; tabs: TabView[] }> {
+		return this.operation(sessionId, action, { tabId }, async (ctx) => {
 			const active = this.requireActive(sessionId, ctx.active);
 			const res = await ctx.ab.run([action], { timeoutMs: this.cmdTimeout });
 			if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "历史操作失败");
@@ -1216,7 +1264,7 @@ export class SessionManager {
 			await this.refreshLocked(sessionId, ctx.ab);
 			const fresh = this.db.getTab(active.id) ?? active;
 			return this.pageInfo(sessionId, fresh);
-		});
+		}, humanToken);
 	}
 
 	async extract(sessionId: string, opts: { tabId?: string } = {}): Promise<{ tabId: string; url: string; title: string; contentType: string; content: string; truncated: boolean }> {
@@ -1256,7 +1304,7 @@ export class SessionManager {
 		return row;
 	}
 
-	async upload(sessionId: string, opts: { tabId?: string; ref: string; fileIds: string[] }): Promise<{ uploaded: number; selector: string; files: string[] }> {
+	async upload(sessionId: string, opts: { tabId?: string; ref: string; fileIds: string[] }, humanToken?: string): Promise<{ uploaded: number; selector: string; files: string[] }> {
 		const ref = this.validateRef(opts.ref);
 		if (!Array.isArray(opts.fileIds) || opts.fileIds.length === 0 || opts.fileIds.length > 10) {
 			throw invalidRequest("请提供 1–10 个已上传文件的 fileId");
@@ -1269,13 +1317,13 @@ export class SessionManager {
 			if (!existsSync(row.path)) throw invalidRequest("上传文件已清理，请重新上传");
 			rows.push(row);
 		}
-		return this.aiOperation(sessionId, "upload", { tabId: opts.tabId, detail: `ref=${ref.slice(0, 60)} files=${rows.length}` }, async (ctx) => {
+		return this.operation(sessionId, "upload", { tabId: opts.tabId, detail: `ref=${ref.slice(0, 60)} files=${rows.length}` }, async (ctx) => {
 			this.requireActive(sessionId, ctx.active);
 			const res = await ctx.ab.run(["upload", ref, ...rows.map((r) => r.path)], { timeoutMs: this.cmdTimeout });
 			if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "文件上传失败");
 			await this.refreshLocked(sessionId, ctx.ab);
 			return { uploaded: Number(res.data?.uploaded ?? rows.length), selector: String(res.data?.selector ?? ref), files: rows.map((r) => r.filename) };
-		});
+		}, humanToken);
 	}
 
 	private downloadView(d: DownloadRow) {
@@ -1290,9 +1338,9 @@ export class SessionManager {
 		};
 	}
 
-	async download(sessionId: string, opts: { tabId?: string; ref: string }): Promise<ReturnType<SessionManager["downloadView"]>> {
+	async download(sessionId: string, opts: { tabId?: string; ref: string }, humanToken?: string): Promise<ReturnType<SessionManager["downloadView"]>> {
 		const ref = this.validateRef(opts.ref);
-		return this.aiOperation(sessionId, "download", { tabId: opts.tabId, detail: `ref=${ref.slice(0, 60)}` }, async (ctx) => {
+		return this.operation(sessionId, "download", { tabId: opts.tabId, detail: `ref=${ref.slice(0, 60)}` }, async (ctx) => {
 			const active = this.requireActive(sessionId, ctx.active);
 			const reqId = `d_${randomBytes(5).toString("hex")}`;
 			const watchDir = path.join(this.config.tmpDir, `dl-${reqId}`);
@@ -1355,12 +1403,49 @@ export class SessionManager {
 			} finally {
 				try { rmSync(watchDir, { recursive: true, force: true }); } catch { /* ignore */ }
 			}
-		});
+		}, humanToken);
 	}
 
 	listDownloads(sessionId: string) {
 		this.mustSession(sessionId);
+		this.syncHumanDownloads(sessionId);
 		return this.db.listDownloads(sessionId).map((d) => this.downloadView(d));
+	}
+
+	/** Downloads clicked by a human in takeover land in the tab's manual folder; import them into records. */
+	private syncHumanDownloads(sessionId: string): void {
+		const dir = path.join(this.config.downloadsDir, sessionId, "manual");
+		if (!existsSync(dir)) return;
+		let names: string[] = [];
+		try { names = readdirSync(dir); } catch { return; }
+		for (const name of names) {
+			if (name.endsWith(".crdownload") || name.endsWith(".tmp")) continue;
+			const source = path.join(dir, name);
+			try {
+				const st = statSync(source);
+				if (!st.isFile() || st.size === 0 || st.size > this.settings.maxDownloadBytes) continue;
+				if (Date.now() - st.mtimeMs < 120) continue;
+				const downloadId = `d_${randomBytes(5).toString("hex")}`;
+				const filename = sanitizeFilename(name) || `download_${downloadId}`;
+				const finalDir = path.join(this.config.downloadsDir, sessionId);
+				mkdirSync(finalDir, { recursive: true, mode: 0o700 });
+				const finalPath = path.join(finalDir, `${downloadId}__${filename}`);
+				renameSync(source, finalPath);
+				const active = this.db.getTab(this.mustSession(sessionId).active_tab_id ?? "");
+				this.db.insertDownload({
+					id: downloadId,
+					session_id: sessionId,
+					tab_id: active?.id ?? null,
+					filename,
+					path: finalPath,
+					size: st.size,
+					url: active?.url ? sanitizeUrl(active.url) : null,
+					content_type: guessContentType(filename),
+					created_at: Date.now(),
+				});
+				this.record({ sessionId, action: "human.download", tabId: active?.id ?? null, url: active?.url ?? null, ok: true, detail: `size=${st.size}` });
+			} catch { /* ignore individual file errors */ }
+		}
 	}
 
 	getDownload(sessionId: string, downloadId: string): DownloadRow {
@@ -1378,6 +1463,42 @@ export class SessionManager {
 		return { deleted: true as const };
 	}
 
+	/** Human copy selection: active element selection or page selection; passwords excluded, text never logged. */
+	async copySelection(sessionId: string, humanToken: string, tabId?: string): Promise<{ text: string }> {
+		return this.operation(sessionId, "human.copy", { tabId, detail: "selection" }, async (ctx) => {
+			const active = this.requireActive(sessionId, ctx.active);
+			const value = await this.chromium.evaluateOnTab(active.target_id, `(() => {
+				const el = document.activeElement;
+				if (el?.type === 'password') return '';
+				if (el?.selectionStart != null) return String(el.value ?? '').slice(el.selectionStart, el.selectionEnd).slice(0, 65536);
+				return (window.getSelection()?.toString() ?? '').slice(0, 65536);
+			})()`);
+			return { text: String(value ?? "") };
+		}, humanToken);
+	}
+
+	/** Complete a page file-chooser request from the human controller. */
+	async uploadChooser(sessionId: string, humanToken: string, backendNodeId: number, fileIds: string[]): Promise<{ uploaded: number; files: string[] }> {
+		if (!Number.isInteger(backendNodeId) || !Array.isArray(fileIds) || fileIds.length === 0 || fileIds.length > 10) {
+			throw invalidRequest("文件选择参数无效");
+		}
+		return this.operation(sessionId, "human.upload", { detail: `files=${fileIds.length}` }, async () => {
+			const chooser = this.pendingChoosers.get(sessionId);
+			if (!chooser || chooser.backendNodeId !== backendNodeId || Date.now() - chooser.at > 300_000) throw invalidRequest("文件选择已失效");
+			const rows: UploadRow[] = [];
+			for (const fileId of fileIds) {
+				if (typeof fileId !== "string") throw invalidRequest("fileId 无效");
+				const row = this.db.getUpload(fileId);
+				if (!row || row.session_id !== sessionId) throw notFound("上传文件不存在或不属于该会话");
+				if (!existsSync(row.path)) throw invalidRequest("上传文件已清理，请重新上传");
+				rows.push(row);
+			}
+			await this.chromium.setFileInputFiles(chooser.targetId, backendNodeId, rows.map((row) => row.path));
+			this.pendingChoosers.delete(sessionId);
+			return { uploaded: rows.length, files: rows.map((row) => row.filename) };
+		}, humanToken);
+	}
+
 	// ---------------------------------------------------------------- takeover
 
 	/** Wait for in-flight AI work, then hand control to a human (or resume with the same token). */
@@ -1386,6 +1507,12 @@ export class SessionManager {
 		return this.queue(sessionId, async () => {
 			const res = this.controller.claim(sessionId, existingToken);
 			this.record({ sessionId, action: "takeover.claim", ok: true, detail: res.resumed ? "resumed" : "new" });
+			// Route any human-triggered download for this session's tabs into its manual folder.
+			const dir = path.join(this.config.downloadsDir, sessionId, "manual");
+			mkdirSync(dir, { recursive: true, mode: 0o700 });
+			for (const tab of this.db.listTabs(sessionId)) {
+				await this.chromium.setTabDownloadDir(tab.target_id, dir).catch(() => undefined);
+			}
 			return res;
 		});
 	}
@@ -1393,6 +1520,7 @@ export class SessionManager {
 	endTakeover(sessionId: string, token: string) {
 		this.mustSession(sessionId);
 		this.controller.release(sessionId, token);
+		this.pendingChoosers.delete(sessionId);
 		this.record({ sessionId, action: "takeover.release", ok: true });
 		return this.controller.state(sessionId);
 	}

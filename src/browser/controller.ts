@@ -54,6 +54,11 @@ export class ControllerRegistry {
 		return { mode: "human", connected: Boolean(e.wsConnId), acquiredAt: e.acquiredAt };
 	}
 
+	verifyToken(sessionId: string, token: string): boolean {
+		const e = this.entries.get(sessionId);
+		return Boolean(e && e.mode === "human" && typeof token === "string" && token.length > 0 && e.token === token);
+	}
+
 	isHuman(sessionId: string): boolean {
 		return this.entries.get(sessionId)?.mode === "human";
 	}

@@ -56,6 +56,7 @@ export async function startMockSite(): Promise<MockSite> {
 		}),
 		"/nav1": () => ({ type: "text/html; charset=utf-8", body: page("Nav One", `<h1>导航一</h1><a id="to2" href="/nav2">下一页</a>`) }),
 		"/popup": () => ({ type: "text/html; charset=utf-8", body: page("Popup", `<h1>弹窗</h1><a id="open-popup" href="/second" target="_blank">打开第二页</a>`) }),
+		"/select": () => ({ type: "text/html; charset=utf-8", body: page("Select", `<h1>选区</h1><p id="sel">hello-selection</p>`, `const r=document.createRange(); r.selectNodeContents(document.getElementById('sel')); const s=getSelection(); s.removeAllRanges(); s.addRange(r);`) }),
 		"/nav2": () => ({ type: "text/html; charset=utf-8", body: page("Nav Two", `<h1>导航二</h1><a id="back1" href="/nav1">上一页</a>`) }),
 		"/anim": () => ({
 			type: "text/html; charset=utf-8",
@@ -67,14 +68,14 @@ export async function startMockSite(): Promise<MockSite> {
 		}),
 		"/download": () => ({
 			type: "text/html; charset=utf-8",
-			body: page("Download", `<h1>下载</h1><a id="dl" href="/report.txt" download="report.txt">下载报告</a>`),
+			body: page("Download", `<h1>下载</h1><a id="dl" href="/report.txt" download="report.txt" style="position:fixed;left:0;top:0;width:140px;height:80px;display:block;z-index:9">下载报告</a>`),
 		}),
 		"/report.txt": () => ({ type: "text/plain; charset=utf-8", body: "report content 1234567890\n", headers: { "content-disposition": "attachment; filename=report.txt" } }),
 		"/upload": () => ({
 			type: "text/html; charset=utf-8",
 			body: page(
 				"Upload",
-				`<h1>上传</h1><input type="file" id="file" /><p id="picked">未选择</p>`,
+				`<h1>上传</h1><input type="file" id="file" style="position:fixed;left:0;top:0;width:120px;height:80px;z-index:9" /><p id="picked">未选择</p>`,
 				`document.getElementById('file').addEventListener('change', (e) => { document.getElementById('picked').textContent = '已选择:' + e.target.files[0].name; });`,
 			),
 		}),

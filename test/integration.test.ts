@@ -256,6 +256,106 @@ test("弹窗自动归属发起会话并持久化，其他会话不可见", { tim
 	await gw.api("DELETE", S(other));
 });
 
+test("人工接管操作：导航、标签、历史、复制、上传、下载与令牌校验", { timeout: 180000 }, async () => {
+	const sid = (await gw.api("POST", "/api/v1/sessions", { label: "human-ops" })).body.session.id;
+	const opened = await createSessionWithPage(gw, "human-dummy", `${site.base}/download`);
+	await gw.api("DELETE", `/api/v1/sessions/${opened.sessionId}`);
+	await gw.api("POST", `${S(sid)}/open`, { url: `${site.base}/download` });
+	const snap = await gw.api("POST", `${S(sid)}/snapshot`, {});
+	const dlRef = findRef(snap.body, "link", "下载报告");
+	const claim = await gw.api("POST", `${S(sid)}/takeover`, {});
+	assert.equal(claim.status, 200);
+	const ctrl = claim.body.controllerToken;
+	const human = (path: string, body: Record<string, unknown> = {}) => gw.api("POST", `${S(sid)}${path}`, { controllerToken: ctrl, ...body });
+
+	// 错误令牌一律拒绝
+	assert.equal((await gw.api("POST", `${S(sid)}/human/navigate`, { controllerToken: "wrong", url: `${site.base}/second` })).status, 403);
+	assert.equal((await gw.api("POST", `${S(sid)}/human/copy`, { controllerToken: "wrong" })).status, 403);
+	assert.equal((await gw.api("POST", `${S(sid)}/snapshot`, {})).status, 409, "接管中 AI 仍被拒绝");
+
+	// 人工点击页面下载链接：进入本会话手动下载目录并自动登记
+	const stream0 = await openStream(gw.streamUrl(sid));
+	stream0.send({ type: "controller", token: ctrl });
+	await stream0.waitFor((m) => m.type === "controller" && m.ok === true);
+	await stream0.waitFor((m) => m.type === "frame", 10000);
+	await sleep(250);
+	stream0.send({ type: "input_mouse", eventType: "mousePressed", x: 60, y: 40, button: "left", clickCount: 1 });
+	stream0.send({ type: "input_mouse", eventType: "mouseReleased", x: 60, y: 40, button: "left", clickCount: 1 });
+	let manual: any;
+	for (let i = 0; i < 80 && !manual; i++) {
+		const detail = await gw.api("GET", S(sid));
+		manual = (detail.body.session.downloads ?? []).find((d: any) => d.filename.includes("report.txt"));
+		if (!manual) await sleep(150);
+	}
+	assert.ok(manual, "人工点击下载应被登记");
+	const manualContent = await fetch(`${gw.base}${manual.contentPath}`, { headers: { authorization: `Bearer ${gw.token}` } });
+	assert.ok((await manualContent.text()).includes("report content"));
+	stream0.close();
+
+	// 下载（人工令牌指定 ref）
+	const dl = await human("/human/download", { ref: dlRef });
+	assert.equal(dl.status, 200, JSON.stringify(dl.body));
+	assert.ok(dl.body.download.filename.includes("report.txt"));
+	const content = await fetch(`${gw.base}${dl.body.download.contentPath}`, { headers: { authorization: `Bearer ${gw.token}` } });
+	assert.ok((await content.text()).includes("report content"));
+
+	// 导航、历史、标签
+	assert.equal((await human("/human/navigate", { url: `${site.base}/nav1` })).status, 200);
+	assert.ok((await human("/human/navigate", { url: `${site.base}/nav2` })).body.page.url.endsWith("/nav2"));
+	assert.ok((await human("/human/history", { action: "back" })).body.page.url.endsWith("/nav1"));
+	assert.ok((await human("/human/history", { action: "forward" })).body.page.url.endsWith("/nav2"));
+	assert.equal((await human("/human/history", { action: "reload" })).status, 200);
+	const newTab = await human("/human/tabs", { url: `${site.base}/select` });
+	assert.equal(newTab.status, 200);
+	assert.equal(newTab.body.tab.tabs.length, 2);
+	const firstTab = newTab.body.tab.tabs.find((tab: any) => !tab.active);
+	const activated = await human(`/human/tabs/${firstTab.id}/activate`, {});
+	assert.equal(activated.status, 200);
+	assert.equal(activated.body.activeTab.id, firstTab.id);
+
+	// 复制选区（仅文本返回，不写日志）
+	const selected = await human("/human/tabs", { url: `${site.base}/select` });
+	const copyTab = selected.body.tab;
+	assert.ok(copyTab.url.endsWith("/select"));
+	const copied = await human("/human/copy", {});
+	assert.equal(copied.status, 200);
+	assert.match(copied.body.text, /hello-selection/);
+
+	// 上传：点击页面文件控件触发 file_chooser，控制连接收到后上传票据文件
+	const uploadTab = await human("/human/tabs", { url: `${site.base}/upload` });
+	assert.equal(uploadTab.status, 200);
+	const stream = await openStream(gw.streamUrl(sid));
+	stream.send({ type: "controller", token: ctrl });
+	await stream.waitFor((m) => m.type === "controller" && m.ok === true);
+	await stream.waitFor((m) => m.type === "status" && m.connected && m.screencasting, 10000);
+	await sleep(300);
+	for (let attempt = 0; attempt < 3; attempt++) {
+		stream.send({ type: "input_mouse", eventType: "mousePressed", x: 60, y: 40, button: "left", clickCount: 1 });
+		stream.send({ type: "input_mouse", eventType: "mouseReleased", x: 60, y: 40, button: "left", clickCount: 1 });
+		await sleep(400);
+		if (stream.messages.some((m) => m.type === "file_chooser")) break;
+	}
+	const chooser = await stream.waitFor((m) => m.type === "file_chooser", 10000);
+	const fileRes = await gw.raw("POST", `${S(sid)}/files?filename=note.txt`, Buffer.from("hello-file"), { "content-type": "application/octet-stream" });
+	const file = await fileRes.json();
+	const uploaded = await human("/human/upload", { backendNodeId: chooser.backendNodeId, fileIds: [file.fileId] });
+	assert.equal(uploaded.status, 200, JSON.stringify(uploaded.body));
+	assert.equal(uploaded.body.uploaded, 1);
+	assert.deepEqual(uploaded.body.files, ["note.txt"]);
+	stream.close();
+
+	// 交还后 AI 恢复并看到上传结果；日志不含选区/文件内容
+	await gw.api("POST", `${S(sid)}/release`, { controllerToken: ctrl });
+	const extract = await gw.api("POST", `${S(sid)}/extract`, {});
+	assert.equal(extract.status, 200);
+	assert.ok(extract.body.content.includes("已选择:note.txt"), extract.body.content);
+	const logs = await gw.api("GET", "/api/v1/logs?limit=300");
+	const text = JSON.stringify(logs.body);
+	assert.ok(!text.includes("hello-selection"));
+	assert.ok(!text.includes("hello-file"));
+	await gw.api("DELETE", S(sid));
+});
+
 test("文件上传与下载", { timeout: 180000 }, async () => {
 	const sid = (await gw.api("POST", "/api/v1/sessions", { label: "files" })).body.session.id;
 

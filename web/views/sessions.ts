@@ -1,4 +1,4 @@
-import { api, errorMessage } from "../lib/api.js";
+import { api, errorMessage, getToken } from "../lib/api.js";
 import { closePopovers, confirmDialog, toast, updateScrollbar } from "../lib/dom.js";
 import { dateTime, esc, modeLabel, qualityLabel, shortId, timeShort } from "../lib/format.js";
 import { icon } from "../lib/icons.js";
@@ -14,6 +14,15 @@ interface TabInfo {
 	updatedAt: number;
 }
 
+interface DownloadInfo {
+	downloadId: string;
+	filename: string;
+	size: number;
+	contentType?: string;
+	createdAt: number;
+	contentPath: string;
+}
+
 interface SessionInfo {
 	id: string;
 	label: string | null;
@@ -25,6 +34,7 @@ interface SessionInfo {
 	quality: number;
 	maxFps: number;
 	tabs?: TabInfo[];
+	downloads?: DownloadInfo[];
 }
 
 export function createSessionsView(sessionId: string | undefined, ctx: ViewContext): ViewInstance {
@@ -151,6 +161,9 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 	let streamErrorCode = "";
 	let tabsSig = "";
 	let lastFrameUrl = "";
+	let downloads: DownloadInfo[] = [];
+	let downloadsSig = "";
+	let pendingChooser: { tabId: string; backendNodeId: number } | null = null;
 
 	el.innerHTML = `
 		<div class="view-header">
@@ -187,6 +200,27 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 						</div>
 					</div>
 				</div>
+				<div class="stage-nav">
+					<button type="button" class="btn secondary small" id="btn-back" title="后退" disabled>后退</button>
+					<button type="button" class="btn secondary small" id="btn-forward" title="前进" disabled>前进</button>
+					<button type="button" class="btn secondary small" id="btn-reload" title="刷新" disabled>刷新</button>
+					<button type="button" class="btn secondary small" id="btn-new-tab" title="新建标签页" disabled>新标签页</button>
+				</div>
+				<form class="input-bar" id="human-nav">
+					<input class="input" id="human-url" placeholder="接管后输入网址并前往" autocomplete="off" aria-label="人工接管网址" disabled />
+					<button type="submit" class="btn secondary small" id="human-go" disabled>前往</button>
+				</form>
+				<div class="upload-prompt" id="upload-prompt" hidden>
+					<span>页面请求选择文件</span>
+					<button type="button" class="btn small" id="upload-pick">选择文件</button>
+					<button type="button" class="btn secondary small" id="upload-cancel">取消</button>
+					<input type="file" id="human-upload" hidden multiple />
+				</div>
+				<div class="stage-menu" id="stage-menu" role="menu" hidden>
+					<button type="button" role="menuitem" data-stage-menu="copy">复制选中文字</button>
+					<button type="button" role="menuitem" data-stage-menu="paste">粘贴</button>
+					<button type="button" role="menuitem" data-stage-menu="reload">刷新</button>
+				</div>
 				<form class="input-bar" id="input-form">
 					<input class="input" id="input-text" placeholder="接管后输入文字并发送" autocomplete="off" aria-label="输入文字" />
 					<button type="submit" class="btn" id="btn-send" aria-label="发送文字" title="发送文字">${icon("send", 18)}</button>
@@ -207,6 +241,10 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 						<button type="button" class="icon-btn small" id="tabs-refresh" aria-label="刷新标签页" title="刷新标签页">${icon("refresh", 16)}</button>
 					</div>
 					<div class="tab-list mt-sm" id="tab-list"></div>
+				</section>
+				<section class="card">
+					<h3 class="card-title">下载</h3>
+					<div class="download-list" id="download-list"><span class="faint small">暂无下载</span></div>
 				</section>
 				<section class="card">
 					<h3 class="card-title">会话信息</h3>
@@ -230,6 +268,19 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 	const stageBadge = q<HTMLElement>("stage-badge");
 	const stageStatus = q<HTMLElement>("stage-status");
 	const takeoverBtn = q<HTMLButtonElement>("btn-takeover");
+	const backBtn = q<HTMLButtonElement>("btn-back");
+	const forwardBtn = q<HTMLButtonElement>("btn-forward");
+	const reloadBtn = q<HTMLButtonElement>("btn-reload");
+	const newTabBtn = q<HTMLButtonElement>("btn-new-tab");
+	const humanNav = q<HTMLFormElement>("human-nav");
+	const humanUrl = q<HTMLInputElement>("human-url");
+	const humanGo = q<HTMLButtonElement>("human-go");
+	const uploadPrompt = q<HTMLElement>("upload-prompt");
+	const uploadPick = q<HTMLButtonElement>("upload-pick");
+	const uploadCancel = q<HTMLButtonElement>("upload-cancel");
+	const uploadInput = q<HTMLInputElement>("human-upload");
+	const stageMenu = q<HTMLElement>("stage-menu");
+	const downloadList = q<HTMLElement>("download-list");
 	const fpsLabel = q<HTMLElement>("fps-label");
 	const qualityLabelEl = q<HTMLElement>("quality-label");
 	const inputForm = q<HTMLFormElement>("input-form");
@@ -285,6 +336,16 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 		takeoverBtn.title = takeoverText;
 		inputText.disabled = !control;
 		sendBtn.disabled = !control;
+		backBtn.disabled = !control;
+		forwardBtn.disabled = !control;
+		reloadBtn.disabled = !control;
+		newTabBtn.disabled = !control;
+		humanUrl.disabled = !control;
+		humanGo.disabled = !control;
+		if (!control) {
+			uploadPrompt.hidden = true;
+			stageMenu.hidden = true;
+		}
 		for (const chip of keysRow.querySelectorAll<HTMLButtonElement>("[data-key]")) chip.disabled = !control;
 		infoMode.textContent = `${controllerState.mode === "human" ? "人工接管" : "AI 操作"}${controllerState.mode === "human" ? (isController ? "（我）" : "（他人）") : ""}`;
 		updateStatusUi();
@@ -351,7 +412,7 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 								<span class="tab-title">${esc(t.title || "未命名页面")}</span>
 								<span class="tab-url">${esc(t.url)}</span>
 							</button>
-							<button type="button" class="icon-btn small" data-tab-close="${esc(t.id)}" aria-label="关闭标签页" title="关闭标签页">${icon("x", 15)}</button>
+							<button type="button" class="icon-btn small" data-tab-close="${esc(t.id)}" aria-label="关闭标签页" title="关闭标签页" ${controllerState.mode === "human" && !isController ? "disabled" : ""}>${icon("x", 15)}</button>
 						</div>`,
 					)
 					.join("");
@@ -360,9 +421,31 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 		const active = tabs.find((t) => t.active);
 		if (active) currentUrl = active.url;
 		infoUrl.textContent = currentUrl || "-";
+		if (document.activeElement !== humanUrl) humanUrl.value = currentUrl === "about:blank" ? "" : currentUrl;
 		if (!currentUrl && session?.activeTab) infoUrl.textContent = session.activeTab.url;
 		updateStatusUi();
 		requestAnimationFrame(() => updateScrollbar());
+	}
+
+	function renderDownloads() {
+		const sig = JSON.stringify(downloads.map((d) => [d.downloadId, d.filename, d.size]));
+		if (sig === downloadsSig) return;
+		downloadsSig = sig;
+		if (!downloads.length) {
+			downloadList.innerHTML = `<span class="faint small">暂无下载</span>`;
+			return;
+		}
+		downloadList.innerHTML = downloads
+			.slice(0, 8)
+			.map(
+				(d) => `<button type="button" class="download-item" data-download-id="${esc(d.downloadId)}" data-content-path="${esc(d.contentPath)}" title="下载 ${esc(d.filename)}">${esc(d.filename)} <span class="faint small">${Math.ceil(d.size / 1024)} KB</span></button>`,
+			)
+			.join("");
+	}
+
+	async function humanCall(path: string, body: Record<string, unknown> = {}) {
+		if (!ctrlToken) throw new Error("尚未接管");
+		return api<any>("POST", `/api/v1/sessions/${encodeURIComponent(sessionId)}${path}`, { controllerToken: ctrlToken, ...body });
 	}
 
 	async function loadDetail(showError = false) {
@@ -377,11 +460,13 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 			if (disposed) return;
 			session = data.session as SessionInfo;
 			tabs = session.tabs ?? [];
+			downloads = session.downloads ?? [];
 			quality = session.quality;
 			if (!streamConnected) maxFps = session.maxFps;
 			if (!stream?.wsOpen) applyController(session.controller);
 			renderHeader();
 			renderTabs();
+			renderDownloads();
 			updateFpsUi();
 			updateQualityUi();
 		} catch (err) {
@@ -440,6 +525,7 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 			onUrl(url: string) {
 				currentUrl = url;
 				infoUrl.textContent = url || "-";
+				if (document.activeElement !== humanUrl) humanUrl.value = url === "about:blank" ? "" : url;
 			},
 			onFrame(dataUrl: string, meta: FrameMeta) {
 				if (dataUrl === lastFrameUrl) return;
@@ -475,6 +561,11 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 					toast(message, "error");
 				}
 			},
+			onFileChooser(event) {
+				if (!canControl()) return;
+				pendingChooser = event;
+				uploadPrompt.hidden = false;
+			},
 		},
 		{ maxFps: 10 },
 	);
@@ -506,7 +597,8 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 			const id = closeBtn.dataset.tabClose;
 			closeBtn.setAttribute("disabled", "true");
 			try {
-				await api("DELETE", `/api/v1/sessions/${encodeURIComponent(sessionId)}/tabs/${encodeURIComponent(id)}`);
+				if (controllerState.mode === "human") await humanCall(`/human/tabs/${encodeURIComponent(id)}/close`);
+				else await api("DELETE", `/api/v1/sessions/${encodeURIComponent(sessionId)}/tabs/${encodeURIComponent(id)}`);
 				await loadDetail();
 			} catch (err) {
 				toast(errorMessage(err), "error");
@@ -518,7 +610,8 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 		if (activateBtn?.dataset.tabActivate) {
 			const id = activateBtn.dataset.tabActivate;
 			try {
-				await api("POST", `/api/v1/sessions/${encodeURIComponent(sessionId)}/tabs/${encodeURIComponent(id)}/activate`, {});
+				if (controllerState.mode === "human") await humanCall(`/human/tabs/${encodeURIComponent(id)}/activate`);
+				else await api("POST", `/api/v1/sessions/${encodeURIComponent(sessionId)}/tabs/${encodeURIComponent(id)}/activate`, {});
 				await loadDetail();
 			} catch (err) {
 				toast(errorMessage(err), "error");
@@ -683,6 +776,115 @@ function createSessionDetail(sessionId: string, ctx: ViewContext): ViewInstance 
 		},
 		{ passive: false },
 	);
+
+	// ---------------- 人工接管操作：导航、标签、历史、剪贴板、右键、文件 ----------------
+	async function humanHistoryAction(action: "back" | "forward" | "reload") {
+		if (!canControl()) return;
+		try {
+			await humanCall("/human/history", { action });
+			await loadDetail();
+		} catch (err) { toast(errorMessage(err), "error"); }
+	}
+	backBtn.addEventListener("click", () => void humanHistoryAction("back"));
+	forwardBtn.addEventListener("click", () => void humanHistoryAction("forward"));
+	reloadBtn.addEventListener("click", () => void humanHistoryAction("reload"));
+	newTabBtn.addEventListener("click", async () => {
+		if (!canControl()) return;
+		try {
+			await humanCall("/human/tabs", { url: "about:blank" });
+			await loadDetail();
+		} catch (err) { toast(errorMessage(err), "error"); }
+	});
+	humanNav.addEventListener("submit", async (ev) => {
+		ev.preventDefault();
+		if (!canControl()) return;
+		const value = humanUrl.value.trim();
+		if (!value) return;
+		const url = /^[a-z][a-z0-9+.-]*:/i.test(value) && !/^[\w.-]+:\d+/.test(value) ? value : `https://${value}`;
+		try {
+			await humanCall("/human/navigate", { url });
+			humanUrl.blur();
+			await loadDetail();
+		} catch (err) { toast(errorMessage(err), "error"); }
+	});
+	stage.addEventListener("contextmenu", (ev) => {
+		if (!canControl()) return;
+		ev.preventDefault();
+		stageMenu.hidden = false;
+		const rect = el.getBoundingClientRect();
+		stageMenu.style.left = `${Math.min(Math.max(8, ev.clientX - rect.left), Math.max(8, rect.width - 170))}px`;
+		stageMenu.style.top = `${Math.max(8, ev.clientY - rect.top)}px`;
+	});
+	document.addEventListener("pointerdown", (ev) => {
+		if (!stageMenu.hidden && !(ev.target as Element).closest("#stage-menu")) stageMenu.hidden = true;
+	});
+	document.addEventListener("keydown", (ev) => {
+		if (ev.key === "Escape") { stageMenu.hidden = true; }
+	});
+	stageMenu.addEventListener("click", async (ev) => {
+		const btn = (ev.target as Element).closest<HTMLButtonElement>("[data-stage-menu]");
+		const kind = btn?.dataset.stageMenu;
+		if (!kind) return;
+		stageMenu.hidden = true;
+		if (!canControl()) return;
+		try {
+			if (kind === "copy") {
+				const res = await humanCall("/human/copy");
+				const text = String(res.text ?? "");
+				if (!text) { toast("没有可复制的选中文字"); return; }
+				if (navigator.clipboard) await navigator.clipboard.writeText(text);
+				else toast("剪贴板不可用", "error");
+				toast("已复制选中文字");
+			} else if (kind === "paste") {
+				if (!navigator.clipboard) { toast("剪贴板不可用", "error"); return; }
+				const text = await navigator.clipboard.readText();
+				if (text) stream.inputText(text);
+			} else if (kind === "reload") {
+				await humanCall("/human/history", { action: "reload" });
+				await loadDetail();
+			}
+		} catch (err) { toast(errorMessage(err), "error"); }
+	});
+	uploadCancel.addEventListener("click", () => { pendingChooser = null; uploadPrompt.hidden = true; uploadInput.value = ""; });
+	uploadPick.addEventListener("click", () => uploadInput.click());
+	uploadInput.addEventListener("change", async () => {
+		const chooser = pendingChooser;
+		const files = [...(uploadInput.files ?? [])];
+		uploadInput.value = "";
+		if (!chooser || !files.length || !canControl()) return;
+		try {
+			const fileIds: string[] = [];
+			for (const file of files) {
+				const res = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/files?filename=${encodeURIComponent(file.name)}`, {
+					method: "POST",
+					headers: { authorization: `Bearer ${getToken()}`, "content-type": "application/octet-stream" },
+					body: await file.arrayBuffer(),
+				});
+				if (!res.ok) throw new Error(`上传 ${file.name} 失败`);
+				const saved = await res.json();
+				fileIds.push(saved.fileId);
+			}
+			await humanCall("/human/upload", { backendNodeId: chooser.backendNodeId, fileIds });
+			pendingChooser = null;
+			uploadPrompt.hidden = true;
+			toast("文件已交给页面");
+			await loadDetail();
+		} catch (err) { toast(errorMessage(err), "error"); }
+	});
+	downloadList.addEventListener("click", async (ev) => {
+		const btn = (ev.target as Element).closest<HTMLButtonElement>("[data-download-id]");
+		if (!btn?.dataset.contentPath) return;
+		try {
+			const res = await fetch(btn.dataset.contentPath, { headers: { authorization: `Bearer ${getToken()}` } });
+			if (!res.ok) throw new Error("下载失败");
+			const url = URL.createObjectURL(await res.blob());
+			const link = document.createElement("a");
+			link.href = url;
+			link.download = btn.textContent?.trim().split("\n")[0] || "download";
+			link.click();
+			setTimeout(() => URL.revokeObjectURL(url), 10000);
+		} catch (err) { toast(errorMessage(err), "error"); }
+	});
 
 	updateFpsUi();
 	updateQualityUi();

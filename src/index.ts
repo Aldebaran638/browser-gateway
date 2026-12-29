@@ -25,6 +25,7 @@ async function main() {
 	const streams = new StreamManager(manager, controller);
 
 	controller.setChangeHandler((sessionId) => streams.broadcastController(sessionId));
+	manager.setFileChooserHandler((sessionId, event) => streams.broadcastFileChooser(sessionId, event));
 	manager.onLog((row) => {
 		if (row.ok === 0) {
 			process.stderr.write(`[gateway] ${row.action} 失败 ${row.error_code ?? ""} ${row.error ?? ""}\n`);

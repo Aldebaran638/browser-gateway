@@ -381,6 +381,19 @@ ws://<host>:<port>/api/v1/sessions/<sessionId>/stream?token=<GATEWAY_TOKEN>
 
 **断线行为**：控制者 WebSocket 关闭后进入宽限期（`takeoverGraceSeconds`，默认 15 秒；0 表示立即交还），期间保持 `mode=human` 并允许用同一 `controllerToken` 重新接管与绑定；超时后自动交还 AI 并广播 `controller` 状态。观察者 WS 断开不影响接管状态，但控制者通道断开即进入宽限计时。
 
+## 人工接管操作 API（controllerToken）
+
+接管期间 AI 路由返回 `409 human_takeover`，以下操作只接受当前 `controllerToken`（缺失/失效/非当前控制者返回 `403 not_controller`），并走同一会话串行队列与会话归属校验：
+
+- `POST /api/v1/sessions/:id/human/navigate` `{ controllerToken, url, tabId? }`：人工导航（允许 `about:blank`；仅人工允许本机 Edge 配置页 `edge://settings/profiles`，供账号登录/配置页使用）。无标签时会新建标签。
+- `POST /api/v1/sessions/:id/human/tabs` `{ controllerToken, url? }`；`POST .../human/tabs/:tabId/activate` / `.../close`：人工新建、切换、关闭标签。
+- `POST /api/v1/sessions/:id/human/history` `{ controllerToken, action: "back"|"forward"|"reload", tabId? }`。
+- `POST /api/v1/sessions/:id/human/copy` `{ controllerToken, tabId? }` → `{ text }`：返回当前活动输入框选区或页面选区（密码框返回空，最多 64 KiB，不写日志）。
+- `POST /api/v1/sessions/:id/human/upload` `{ controllerToken, backendNodeId, fileIds }`：先通过 `POST /files?filename=` 上传到本会话临时上传区，再完成页面文件选择器回填；文件仅留在会话上传区/页面，不进日志。
+- `POST /api/v1/sessions/:id/human/download` `{ controllerToken, ref, tabId? }`：按快照引用触发下载并落库；人工直接点击页面下载也会进入本会话 `downloads` 记录（`human.download`）。
+- 页面打开文件选择器时，网关通过实时流广播 `{ "type": "file_chooser", "tabId", "backendNodeId" }` 给该会话的客户端；管理后台接管态显示选择文件提示并调用人工上传接口。
+- 人工下载的文件与 AI 下载使用同一 `downloads` 记录与鉴权下载端点；默认拒绝跨会话访问，不记录文件内容或剪贴板文本到日志。
+
 ## 静态资源
 
 `GET /` 返回管理后台页面；`assets/js/css` 位于 `/styles.css`、`/theme.js`、`/build/*.js`。静态页面带 CSP，仅允许同源脚本与样式。

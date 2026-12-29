@@ -145,6 +145,7 @@ test("管理后台：登录、视图、实时画面、接管与响应式布局",
 		await waitFor("document.getElementById('takeover-label')?.textContent === '交还 AI' && !document.getElementById('input-text').disabled", 8000, "接管生效");
 		assert.equal((await gw.api("GET", `/api/v1/sessions/${session}`)).body.session.controller.mode, "human");
 		assert.equal((await gw.api("POST", `/api/v1/sessions/${session}/snapshot`, {})).status, 409, "接管期间 AI 快照应被拒绝");
+		assert.equal(await evalJs("!!document.getElementById('human-upload') && !!document.getElementById('upload-prompt') && !!document.getElementById('download-list')"), true);
 		await evalJs("document.getElementById('btn-takeover').click()");
 		await waitFor("document.getElementById('takeover-label')?.textContent === '接管'", 8000, "交还生效");
 		assert.equal((await gw.api("GET", `/api/v1/sessions/${session}`)).body.session.controller.mode, "ai");
@@ -155,6 +156,28 @@ test("管理后台：登录、视图、实时画面、接管与响应式布局",
 		await waitFor("(() => { const active = document.querySelector('.tab-item.active .tab-url'); return !!active && active.textContent.includes('/login'); })()", 20000, "切换到登录标签页");
 		await evalJs("(() => { const btns = document.querySelectorAll('[data-tab-close]'); if (btns.length > 1) btns[btns.length - 1].click(); return true; })()");
 		await waitFor("document.querySelectorAll('.tab-item').length === 1", 20000, "关闭标签页后列表更新");
+
+		// 人工接管：地址导航、历史、右键菜单、人工新建标签
+		await evalJs("document.getElementById('btn-takeover').click()");
+		await waitFor("document.getElementById('takeover-label')?.textContent === '交还 AI' && !document.getElementById('human-url').disabled", 8000, "再次接管");
+		await evalJs(`(() => { const u = document.getElementById('human-url'); u.value = ${JSON.stringify(`${site.base}/select`)}; document.getElementById('human-go').click(); return true; })()`);
+		await waitFor(`document.getElementById('info-url')?.textContent.includes('/select')`, 20000, "接管导航");
+		await evalJs("document.getElementById('btn-back').click()");
+		await waitFor(`document.getElementById('info-url')?.textContent.includes('/login')`, 20000, "接管后退");
+		await evalJs("document.getElementById('btn-forward').click()");
+		await waitFor(`document.getElementById('info-url')?.textContent.includes('/select')`, 20000, "接管前进");
+		await evalJs("document.getElementById('btn-reload').click()");
+		await sleep(600);
+		await evalJs("document.getElementById('stage').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 120 })); true");
+		await waitFor("document.getElementById('stage-menu').hidden === false", 5000, "右键菜单显示");
+		await evalJs("document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); true");
+		await waitFor("document.getElementById('stage-menu').hidden === true", 5000, "右键菜单关闭");
+		await evalJs("document.getElementById('btn-new-tab').click()");
+		await waitFor("document.querySelectorAll('.tab-item').length === 2", 20000, "人工新建标签");
+		await evalJs("document.querySelectorAll('[data-tab-close]')[1].click()");
+		await waitFor("document.querySelectorAll('.tab-item').length === 1", 20000, "人工关闭标签");
+		await evalJs("document.getElementById('btn-takeover').click()");
+		await waitFor("document.getElementById('takeover-label')?.textContent === '接管'", 8000, "第三次交还");
 
 		// 其余页面可访问
 		await evalJs("location.hash = '#/browser'");

@@ -303,6 +303,44 @@ export function createHttpHandler(deps: HttpDeps): (req: http.IncomingMessage, r
 	});
 	route("POST", "/api/v1/sessions/:id/takeover/force", (ctx) => ({ controller: manager.forceReleaseTakeover(ctx.params.id) }));
 
+	// ---- human controller operations (require controllerToken, allowed during takeover) ----
+	const humanToken = (body: any) => String(body.controllerToken ?? "");
+	route("POST", "/api/v1/sessions/:id/human/navigate", async (ctx) => {
+		const body = await ctx.body();
+		return { page: await manager.navigate(ctx.params.id, String(body.url ?? ""), optionalId(body.tabId), humanToken(body)) };
+	});
+	route("POST", "/api/v1/sessions/:id/human/history", async (ctx) => {
+		const body = await ctx.body();
+		const action = String(body.action ?? "");
+		if (!["back", "forward", "reload"].includes(action)) throw invalidRequest("历史操作无效");
+		return { page: await manager.history(ctx.params.id, action as "back" | "forward" | "reload", optionalId(body.tabId), humanToken(body)) };
+	});
+	route("POST", "/api/v1/sessions/:id/human/tabs", async (ctx) => {
+		const body = await ctx.body();
+		return { tab: await manager.openTab(ctx.params.id, String(body.url ?? "about:blank"), humanToken(body)) };
+	});
+	route("POST", "/api/v1/sessions/:id/human/tabs/:tabId/activate", async (ctx) => {
+		const body = await ctx.body();
+		return manager.activateTab(ctx.params.id, ctx.params.tabId, humanToken(body));
+	});
+	route("POST", "/api/v1/sessions/:id/human/tabs/:tabId/close", async (ctx) => {
+		const body = await ctx.body();
+		return manager.closeTab(ctx.params.id, ctx.params.tabId, humanToken(body));
+	});
+	route("POST", "/api/v1/sessions/:id/human/copy", async (ctx) => {
+		const body = await ctx.body();
+		return manager.copySelection(ctx.params.id, humanToken(body), optionalId(body.tabId));
+	});
+	route("POST", "/api/v1/sessions/:id/human/upload", async (ctx) => {
+		const body = await ctx.body();
+		const fileIds = Array.isArray(body.fileIds) ? body.fileIds.map(String) : body.fileId ? [String(body.fileId)] : [];
+		return manager.uploadChooser(ctx.params.id, humanToken(body), Number(body.backendNodeId), fileIds);
+	});
+	route("POST", "/api/v1/sessions/:id/human/download", async (ctx) => {
+		const body = await ctx.body();
+		return { download: await manager.download(ctx.params.id, { tabId: optionalId(body.tabId), ref: String(body.ref ?? "") }, humanToken(body)) };
+	});
+
 	// ---- dispatch ----
 	return async (req, res) => {
 		securityHeaders(res);

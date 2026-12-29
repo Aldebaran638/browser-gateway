@@ -44,6 +44,7 @@ export interface StreamCallbacks {
 	onController?(state: ControllerState): void;
 	onBound?(ok: boolean): void;
 	onError?(code: string, message: string): void;
+	onFileChooser?(event: { tabId: string; backendNodeId: number }): void;
 }
 
 export class SessionStream {
@@ -115,6 +116,11 @@ export class SessionStream {
 					break;
 				case "error":
 					this.cb.onError?.(String(msg.code ?? "error"), String(msg.message ?? "实时画面出错"));
+					break;
+				case "file_chooser":
+					if (typeof msg.tabId === "string" && Number.isInteger(Number(msg.backendNodeId))) {
+						this.cb.onFileChooser?.({ tabId: msg.tabId, backendNodeId: Number(msg.backendNodeId) });
+					}
 					break;
 				default:
 					break;

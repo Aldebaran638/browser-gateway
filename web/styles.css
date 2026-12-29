@@ -1235,3 +1235,54 @@ select.input {
 .input:focus-visible {
 	outline: none;
 }
+
+/* Human takeover controls */
+.upload-prompt {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+	padding: 6px 8px;
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	background: var(--surface);
+	font-size: 12px;
+}
+.upload-prompt[hidden] { display: none; }
+.stage-menu {
+	position: absolute;
+	z-index: 40;
+	display: grid;
+	min-width: 152px;
+	padding: 4px;
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	background: var(--surface);
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+.stage-menu[hidden] { display: none; }
+.stage-menu button {
+	border: 0;
+	background: none;
+	color: var(--text);
+	text-align: left;
+	padding: 7px 9px;
+	border-radius: 7px;
+	font: inherit;
+	font-size: 12px;
+}
+.stage-menu button:hover { background: var(--surface-2); }
+.download-list { display: grid; gap: 4px; margin-top: 6px; }
+.download-item {
+	border: 0;
+	background: none;
+	color: var(--text);
+	text-align: left;
+	padding: 6px 4px;
+	border-bottom: 1px solid var(--border);
+	font: inherit;
+	font-size: 12px;
+	overflow-wrap: anywhere;
+}
+
+.stage-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }

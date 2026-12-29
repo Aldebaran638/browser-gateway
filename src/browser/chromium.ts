@@ -58,6 +58,7 @@ export class ChromiumManager extends EventEmitter {
 	private restartedPending = false;
 	private readonly downloadSessions = new Map<string, string>();
 	private readonly loginScripted = new Set<string>();
+	private readonly fileIntercept = new Set<string>();
 	private usesXvfb = false;
 
 	constructor(private readonly config: Config, private readonly guard: GuardProxy) {
@@ -244,6 +245,7 @@ export class ChromiumManager extends EventEmitter {
 		this.cdpClient = client;
 		this.downloadSessions.clear();
 		this.loginScripted.clear();
+		this.fileIntercept.clear();
 		if (previous && previous !== client) previous.close();
 		this.cdpPort = port;
 		this.version = version;
@@ -255,6 +257,11 @@ export class ChromiumManager extends EventEmitter {
 		client.on("Target.targetCreated", (params: any) => this.emit("targetCreated", params?.targetInfo));
 		client.on("Target.targetInfoChanged", (params: any) => this.emit("targetInfoChanged", params?.targetInfo));
 		client.on("Target.targetDestroyed", (params: any) => this.emit("targetDestroyed", params));
+		client.on("Page.fileChooserOpened", (params: any, sessionId?: string) => {
+			if (!sessionId) return;
+			const targetId = [...this.downloadSessions.entries()].find(([, id]) => id === sessionId)?.[0];
+			if (targetId) this.emit("fileChooser", { targetId, backendNodeId: params?.backendNodeId, mode: params?.mode });
+		});
 		client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
 		client.onClose(() => {
 			if (this.cdpClient !== client) return;
@@ -358,6 +365,11 @@ export class ChromiumManager extends EventEmitter {
 				await client.send("Page.addScriptToEvaluateOnNewDocument", { source: LOGIN_HELP_SCRIPT }, sessionId).catch(() => undefined);
 				this.loginScripted.add(sessionId);
 			}
+			if (!this.fileIntercept.has(sessionId)) {
+				await client.send("Page.enable", {}, sessionId).catch(() => undefined);
+				await client.send("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId).catch(() => undefined);
+				this.fileIntercept.add(sessionId);
+			}
 			await client.send("Emulation.setUserAgentOverride", {
 				userAgent: emu.userAgent,
 				platform: emu.mobile ? "Android" : "Linux x86_64",
@@ -370,6 +382,26 @@ export class ChromiumManager extends EventEmitter {
 		} catch {
 			return false;
 		}
+	}
+
+	async evaluateOnTab(targetId: string, expression: string): Promise<unknown> {
+		const client = this.cdpClient;
+		if (!client) throw new Error("浏览器未运行");
+		const sessionId = await this.attachTabSession(targetId);
+		if (!sessionId) throw new Error("目标标签页不可用");
+		const r = await client.send<{ result?: { value?: unknown }; exceptionDetails?: { text?: string } }>("Runtime.evaluate", {
+			expression, returnByValue: true, awaitPromise: true, userGesture: true,
+		}, sessionId);
+		if (r.exceptionDetails) throw new Error(r.exceptionDetails.text ?? "页面脚本错误");
+		return r.result?.value;
+	}
+
+	async setFileInputFiles(targetId: string, backendNodeId: number, files: string[]): Promise<void> {
+		const client = this.cdpClient;
+		if (!client) throw new Error("浏览器未运行");
+		const sessionId = await this.attachTabSession(targetId);
+		if (!sessionId) throw new Error("目标标签页不可用");
+		await client.send("DOM.setFileInputFiles", { backendNodeId, files }, sessionId);
 	}
 
 	async close() {
