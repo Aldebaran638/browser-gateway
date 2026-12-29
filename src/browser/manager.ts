@@ -815,7 +815,13 @@ export class SessionManager {
 	pluginSessionFor(principal: string): string {
 		const existing = this.db.getPluginSession(principal);
 		if (existing && this.db.getSession(existing)) return existing;
-		const created = this.createSession({ label: `plugin:${principal.slice(0, 40)}` });
+		const label = `plugin:${principal.slice(0, 40)}`;
+		const reused = this.db.listSessions().find((session) => session.label === label);
+		if (reused) {
+			this.db.setPluginSession(principal, reused.id);
+			return reused.id;
+		}
+		const created = this.createSession({ label });
 		this.db.setPluginSession(principal, created.id);
 		return created.id;
 	}
