@@ -98,6 +98,10 @@ test("Aldera /invoke: 九工具契约、rN 引用映射、会话隔离与接管�
 	assert.ok(mapped, JSON.stringify(sessions.body.sessions));
 	const claim = await gw.api("POST", `/api/v1/sessions/${mapped.id}/takeover`, {});
 	assert.equal(claim.status, 200);
+	assert.equal((await gw.api("POST", `/api/v1/sessions/${mapped.id}/takeover`, {})).status, 409);
+	assert.equal((await invoke("browser.tabs", { action: "list" })).status, 409);
+	assert.equal((await invoke("browser.tabs", { action: "close", pageId })).status, 409);
+	assert.equal((await invoke("browser.screenshot", { pageId })).status, 409);
 	assert.equal((await invoke("browser.snapshot", { pageId })).status, 409);
 	assert.equal((await invoke("browser.open", { url: `${site.base}/second` })).status, 409);
 	await gw.api("POST", `/api/v1/sessions/${mapped.id}/release`, { controllerToken: claim.body.controllerToken });

@@ -4,7 +4,7 @@
  * Tool names/parameters match the legacy mobile browser tools; refs rN map to gateway @eN.
  */
 import type { SessionManager } from "./browser/manager.ts";
-import { invalidRequest } from "./errors.ts";
+import { conflict, invalidRequest } from "./errors.ts";
 
 type Input = Record<string, unknown>;
 const MAIN_REF = /^r(\d+)$/;
@@ -58,8 +58,17 @@ function toPage(tab: { id?: string; tabId?: string; url: string; title: string }
 	return { pageId: tab.id ?? tab.tabId, url: tab.url, title: tab.title };
 }
 
-function tabList(manager: SessionManager, sessionId: string) {
-	return manager.listTabs(sessionId).then((tabs) => tabs.map((tab) => ({ id: tab.id, url: tab.url, title: tab.title, active: tab.active })));
+async function tabList(manager: SessionManager, sessionId: string) {
+	// The management API also serves human viewers. AI must not see even titles during takeover.
+	const check = () => {
+		if (manager.getSessionView(sessionId).controller.mode === "human") {
+			throw conflict("human_takeover", "会话处于人工接管中，AI 暂时不能读取或操作页面");
+		}
+	};
+	check();
+	const tabs = await manager.listTabs(sessionId);
+	check();
+	return tabs.map((tab) => ({ id: tab.id, url: tab.url, title: tab.title, active: tab.active }));
 }
 
 export function createPluginBridge(manager: SessionManager) {
