@@ -384,13 +384,13 @@ export class ChromiumManager extends EventEmitter {
 		}
 	}
 
-	async evaluateOnTab(targetId: string, expression: string): Promise<unknown> {
+	async evaluateOnTab(targetId: string, expression: string, mode: "gesture" | "passive" = "gesture"): Promise<unknown> {
 		const client = this.cdpClient;
 		if (!client) throw new Error("浏览器未运行");
 		const sessionId = await this.attachTabSession(targetId);
 		if (!sessionId) throw new Error("目标标签页不可用");
 		const r = await client.send<{ result?: { value?: unknown }; exceptionDetails?: { text?: string } }>("Runtime.evaluate", {
-			expression, returnByValue: true, awaitPromise: true, userGesture: true,
+			expression, returnByValue: true, awaitPromise: true, userGesture: mode === "gesture",
 		}, sessionId);
 		if (r.exceptionDetails) throw new Error(r.exceptionDetails.text ?? "页面脚本错误");
 		return r.result?.value;

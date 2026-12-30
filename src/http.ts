@@ -334,6 +334,14 @@ export function createHttpHandler(deps: HttpDeps): (req: http.IncomingMessage, r
 		const body = await ctx.body();
 		return manager.closeTab(ctx.params.id, ctx.params.tabId, humanToken(body));
 	});
+	route("POST", "/api/v1/sessions/:id/human/fields", async (ctx) => {
+		const body = await ctx.body();
+		return { fields: await manager.fieldRects(ctx.params.id, humanToken(body), String(body.tabId ?? "")) };
+	});
+	route("POST", "/api/v1/sessions/:id/human/select-all", async (ctx) => {
+		const body = await ctx.body();
+		return manager.selectAll(ctx.params.id, humanToken(body), String(body.tabId ?? ""));
+	});
 	route("POST", "/api/v1/sessions/:id/human/copy", async (ctx) => {
 		const body = await ctx.body();
 		return manager.copySelection(ctx.params.id, humanToken(body), optionalId(body.tabId));

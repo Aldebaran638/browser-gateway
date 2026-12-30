@@ -70,6 +70,17 @@ interface LogInput {
 
 const REF_PATTERN = /^[^\n\r\0]{1,512}$/;
 
+const signInHosts = new Set(["odc.officeapps.live.com", "login.live.com", "login.microsoftonline.com", "login.microsoft.com", "account.live.com"]);
+
+/** An Edge login without an opener must have exactly one human-controlled profile tab. */
+export function edgeSignInOwner(url: string, tabs: TabRow[], controller: ControllerRegistry) {
+	if (!URL.canParse(url)) return undefined;
+	const target = new URL(url);
+	if (target.protocol !== "https:" || !signInHosts.has(target.hostname) || target.port || target.username || target.password) return undefined;
+	const profiles = tabs.filter(tab => tab.active === 1 && tab.url === "edge://settings/profiles" && controller.isHuman(tab.session_id));
+	return profiles.length === 1 ? profiles[0] : undefined;
+}
+
 export class SessionManager {
 	private readonly tails = new Map<string, Promise<unknown>>();
 	private readonly streamPorts = new Map<string, number>();
@@ -147,12 +158,14 @@ export class SessionManager {
 
 	/** A page opened by an owned tab belongs to that tab's session and becomes a tracked tab. */
 	private onTargetCreated(info: any): void {
-		if (!this.popupsReady || !info || info.type !== "page" || !info.openerId || !info.targetId) return;
-		const opener = this.db.findTabByTarget(String(info.openerId));
+		if (!this.popupsReady || !info || info.type !== "page" || !info.targetId) return;
+		const findOwner = () => info.openerId ? this.db.findTabByTarget(String(info.openerId)) :
+			this.chromium.getInfo().engine === "edge" ? edgeSignInOwner(String(info.url), this.db.listAllTabs(), this.controller) : undefined;
+		const opener = findOwner();
 		if (!opener || this.db.findTabByTarget(String(info.targetId))) return;
 		const sessionId = opener.session_id;
 		void this.queue(sessionId, async () => {
-			if (this.db.findTabByTarget(String(info.targetId))) return;
+			if (this.db.findTabByTarget(String(info.targetId)) || findOwner()?.id !== opener.id) return;
 			const tabs = this.db.listTabs(sessionId);
 			const now = Date.now();
 			const id = `t_${randomBytes(5).toString("hex")}`;
@@ -187,7 +200,11 @@ export class SessionManager {
 	private onTargetInfoChanged(info: any): void {
 		if (!info?.targetId || !info.url) return;
 		const tab = this.db.findTabByTarget(String(info.targetId));
-		if (!tab) return;
+		if (!tab) {
+			// Edge may first announce a blank target and only later set the login URL.
+			if (!info.openerId && String(info.url).startsWith("https://")) this.onTargetCreated(info);
+			return;
+		}
 		const url = String(info.url);
 		const title = String(info.title ?? tab.title);
 		if (url === tab.url && title === tab.title) return;
@@ -1498,6 +1515,27 @@ export class SessionManager {
 			})()`);
 			return { text: String(value ?? "") };
 		}, humanToken);
+	}
+
+	/** Passive frame metadata: never request input names, contents or focus. */
+	async fieldRects(sessionId: string, token: string, tabId: string) {
+		const current = () => this.controller.verifyToken(sessionId, token) && this.mustSession(sessionId).active_tab_id === tabId;
+		if (!current()) throw forbidden("not_controller", "未接管当前标签页");
+		const tab = this.mustOwnTab(sessionId, tabId);
+		const rects = await this.chromium.evaluateOnTab(tab.target_id, `Array.from(document.querySelectorAll('input,textarea,[contenteditable=true]'))
+			.filter(el => !el.disabled && !el.readOnly && (el.isContentEditable || el.tagName === 'TEXTAREA' || ['text','number','email','tel','password','url','search'].includes(el.type)))
+			.map(el => el.getBoundingClientRect()).filter(r => r.width && r.height && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth)
+			.slice(0,128).map(r => [r.left/innerWidth,r.top/innerHeight,r.right/innerWidth,r.bottom/innerHeight])`, "passive");
+		if (!current() || !Array.isArray(rects)) return [];
+		return rects.slice(0, 128).filter(r => Array.isArray(r) && r.length === 4 && r.every(Number.isFinite));
+	}
+
+	async selectAll(sessionId: string, token: string, tabId: string) {
+		return this.operation(sessionId, "human.select_all", {}, async (ctx) => {
+			if (!ctx.active || ctx.active.id !== tabId || !this.controller.verifyToken(sessionId, token)) throw forbidden("not_controller", "未接管当前标签页");
+			await this.chromium.evaluateOnTab(ctx.active.target_id, `document.execCommand('selectAll')`);
+			return { ok: true };
+		}, token);
 	}
 
 	/** Complete a page file-chooser request from the human controller. */
