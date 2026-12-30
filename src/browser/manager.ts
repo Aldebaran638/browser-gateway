@@ -211,6 +211,10 @@ export class SessionManager {
 				for (const item of rest) this.db.updateTab(item.id, { active: item.id === next?.id ? 1 : 0, updated_at: now });
 				this.db.updateSession(sessionId, { active_tab_id: next?.id ?? null, updated_at: now });
 			}
+			if (this.controller.isHuman(sessionId)) {
+				const active = rest.find(item => item.id === this.mustSession(sessionId).active_tab_id);
+				if (active) await this.manualDownloads(sessionId, active.target_id);
+			}
 			this.activeLiveTargets.delete(sessionId);
 		}).catch(() => undefined);
 	}
@@ -942,6 +946,12 @@ export class SessionManager {
 		};
 	}
 
+	/** Closing the target that set the download path can reset Chromium's default folder. */
+	private async manualDownloads(sessionId: string, targetId: string) {
+		const dir = path.join(this.config.downloadsDir, sessionId, "manual");
+		await this.chromium.setTabDownloadDir(targetId, dir);
+	}
+
 	/** Create a new owned tab: start blank, apply emulation/viewport, then navigate. */
 	private async createTabLocked(sessionId: string, ab: AgentBrowser, url: string): Promise<string> {
 		let targetId = "";
@@ -983,11 +993,7 @@ export class SessionManager {
 		});
 		this.db.updateSession(sessionId, { active_tab_id: tabId, updated_at: now });
 		await this.applyEmulationToTab(targetId);
-		if (this.controller.isHuman(sessionId)) {
-			const dir = path.join(this.config.downloadsDir, sessionId, "manual");
-			mkdirSync(dir, { recursive: true, mode: 0o700 });
-			await this.chromium.setTabDownloadDir(targetId, dir).catch(() => undefined);
-		}
+		if (this.controller.isHuman(sessionId)) await this.manualDownloads(sessionId, targetId);
 		await this.ensureSessionViewportLocked(sessionId, ab);
 		await this.syncKeepLive(sessionId, ab, targetId);
 		if (url && url !== "about:blank") {
@@ -1042,6 +1048,7 @@ export class SessionManager {
 				this.db.updateSession(sessionId, { active_tab_id: next.id, updated_at: now });
 				const sw = await ctx.ab.run(["tab", next.target_id], { timeoutMs: this.cmdTimeout }).catch(() => undefined);
 				if (sw && sw.ok) await this.syncKeepLive(sessionId, ctx.ab, next.target_id);
+				if (this.controller.isHuman(sessionId)) await this.manualDownloads(sessionId, next.target_id);
 			} else {
 				this.db.updateSession(sessionId, { active_tab_id: null, updated_at: now });
 				this.activeLiveTargets.delete(sessionId);
@@ -1059,6 +1066,7 @@ export class SessionManager {
 			// reconcileLocked restored the session's persisted active tab; now bind the requested one.
 			const tab = this.mustOwnTab(sessionId, tabId);
 			const bound = await this.bindTabLocked(sessionId, ctx.ab, tab);
+			if (this.controller.isHuman(sessionId)) await this.manualDownloads(sessionId, bound.target_id);
 			await this.refreshLocked(sessionId, ctx.ab);
 			const fresh = this.db.getTab(bound.id) ?? bound;
 			return { activeTab: this.tabView(fresh), tabs: this.db.listTabs(sessionId).map((t) => this.tabView(t)) };
