@@ -1,17 +1,23 @@
 <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
 *{box-sizing:border-box}html,body{margin:0;height:100%;font:14px system-ui,sans-serif;background:#111;color:#eee}
 #wrap{display:flex;flex-direction:column;height:100%;min-width:0}
-header{display:flex;align-items:center;gap:4px;padding:4px;background:#1c1c1f;flex-wrap:wrap}
-button{background:none;border:0;color:#ddd;font:inherit;min-width:34px;min-height:34px;padding:4px 8px;border-radius:6px}
+header{display:flex;align-items:center;gap:2px;padding:4px;background:#1c1c1f;flex:none}
+button{background:none;border:0;color:#ddd;font:inherit;min-width:34px;min-height:36px;padding:4px 6px;border-radius:6px;white-space:nowrap;transition:transform .14s ease,color .18s ease}
+header button{flex:none}
+#close{font-size:20px}
+@media(max-width:380px){header{gap:0}header button{min-width:30px;padding-inline:4px}#dot{display:none}}
 button:disabled{opacity:.35}button:active{transform:scale(.94)}
-#addr{display:flex;flex:1;min-width:120px;background:#2a2a30;border-radius:8px}
-#addr input{flex:1;min-width:0;border:0;background:transparent;color:#fff;padding:7px 8px;font:inherit}
+#addr{display:flex;flex:1;min-width:0;background:#2a2a30;border-radius:8px}
+#addr input{flex:1;font-variant-numeric:tabular-nums;min-width:0;border:0;background:transparent;color:#fff;padding:7px 8px;font:inherit}
 #tabs{display:flex;overflow-x:auto;gap:4px;padding:2px 6px;background:#151518;min-height:36px}
 .tab{display:flex;align-items:center;background:#222;border-radius:6px;max-width:220px}.tab.on{background:#3a3a46}.tab span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 6px}
 #stage{position:relative;flex:1;min-height:0;overflow:auto;display:flex;align-items:flex-start;justify-content:center;background:#000;touch-action:none}
 #frame{width:min(100%,50vh);height:auto;user-select:none;-webkit-user-select:none;display:block}
 #stage.wide #frame{width:min(200%,100vh);max-width:none}
-#empty{position:absolute;inset:0;display:grid;place-items:center;color:#888;pointer-events:none}
+#tabs:empty{display:none}
+.tab button:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis}
+#stage:not(.ready) #frame{visibility:hidden}
+#empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:18px;color:#bebec6;pointer-events:none}
 #stage.ready #empty{display:none}
 #err{padding:6px 10px;background:#4a1f1f;color:#ffb4b4}
 #keys{display:flex;gap:4px;padding:4px 6px;background:#1c1c1f;flex-wrap:wrap}
@@ -23,12 +29,12 @@ button:disabled{opacity:.35}button:active{transform:scale(.94)}
 </style></head><body><div id="wrap">
 <header><span id="dot" style="width:8px;height:8px;border-radius:50%;background:#888;margin:0 4px"></span>
 <button id="back" aria-label="后退" disabled>←</button><button id="fwd" aria-label="前进" disabled>→</button><button id="reload" aria-label="刷新" disabled>↻</button>
-<form id="addr"><input id="url" aria-label="当前标签网址" placeholder="输入网址" autocomplete="off"><button type="submit" aria-label="打开" disabled>→</button></form>
+<div id="addr"><input id="url" aria-label="当前标签网址" placeholder="输入网址" autocomplete="off" enterkeyhint="go"><button id="go" type="button" aria-label="打开" disabled>→</button></div>
 <button id="plus" aria-label="新建标签页" disabled>＋</button><button id="take" disabled>接管</button><button id="close" aria-label="关闭浏览器面板">×</button></header>
 <div id="tabs" aria-label="标签页"></div>
 <div id="pickbar" hidden><span>页面请求选择文件</span><button id="pick">选择文件</button><button id="pickcancel">取消</button></div>
 <div id="err" role="status" hidden></div>
-<div id="stage"><img id="frame" alt="浏览器实时画面" draggable="false"><div id="empty">等待页面画面…</div></div>
+<div id="stage"><img id="frame" alt="" aria-label="浏览器实时画面" draggable="false"><div id="empty" role="status">正在连接浏览器…</div></div>
 <div id="keys"><button data-k="Enter">Enter</button><button data-k="Tab">Tab</button><button data-k="Escape">Esc</button><button data-k="Backspace">退格</button><button data-k="ArrowUp" aria-label="方向上">↑</button><button data-k="ArrowDown" aria-label="方向下">↓</button></div>
 <input id="key" aria-label="网页键盘输入" autocomplete="off" autocapitalize="none" spellcheck="false">
 <input id="file" type="file" hidden multiple>
@@ -39,12 +45,33 @@ const $=id=>document.getElementById(id);
 let port,ticket="",state={pages:[],activeId:"",controller:"ai"},fields=[],wide=false,gesture;
 const self=()=>state.controller==="self";
 const sendMsg=m=>{if(port)port.postMessage({type:"browser-command",message:m})};
+let lastPage,waitTimer;
+function hint(){
+ const active=state.pages.find(p=>p.id===state.activeId);
+ if(!active||active.url==="about:blank")return self()?"在顶部输入网址，按回车打开网页":state.controller==="other"?"其他设备正在操作，尚未打开网页":"点右上角「接管」，再输入网址";
+ return "正在加载网页画面…";
+}
+function resetFrame(){
+ clearTimeout(waitTimer);
+ $("stage").classList.remove("ready");
+ $("frame").removeAttribute("src");
+ if(state.activeId)waitTimer=setTimeout(()=>{
+  if(!$("stage").classList.contains("ready"))$("empty").textContent=self()?"未收到画面，请点刷新重试":"未收到画面，请关闭后重新打开";
+ },12000);
+}
+$("frame").onload=()=>{if($("frame").naturalWidth){clearTimeout(waitTimer);$("stage").classList.add("ready")}};
+$("frame").onerror=()=>{if(!$("frame").hasAttribute("src"))return;clearTimeout(waitTimer);$("stage").classList.remove("ready");$("empty").textContent="画面加载失败，请重新打开浏览器"};
 function render(){
  const active=state.pages.find(p=>p.id===state.activeId), taken=self();
+ if(lastPage!==state.activeId){lastPage=state.activeId;resetFrame()}
+ $("empty").textContent=hint();
+ $("keys").hidden=!taken||!active;
+ $("url").placeholder=taken?"输入网址":"网址";
  $("dot").style.background=taken?"#4ea1ff":state.controller==="other"?"#e6a23c":"#666";
  $("take").textContent=taken?"交还":state.controller==="other"?"旁观":"接管";
  $("take").disabled=state.controller==="other";
- $("back").disabled=$("fwd").disabled=$("reload").disabled=$("url").disabled=$("plus").disabled=!taken;
+ $("back").disabled=$("fwd").disabled=$("reload").disabled=!taken||!active;
+ $("url").disabled=$("plus").disabled=!taken;
  $("addr").querySelector("button").disabled=!taken;
  if(document.activeElement!==$("url"))$("url").value=active?.url==="about:blank"?"":active?.url??"";
  $("tabs").innerHTML="";
@@ -77,7 +104,9 @@ $("fwd").onclick=()=>sendMsg({type:"browser-human-history",direction:"forward",i
 $("reload").onclick=()=>sendMsg({type:"browser-human-reload",id:state.activeId});
 $("plus").onclick=()=>sendMsg({type:"browser-human-open",url:"about:blank"});
 $("close").onclick=()=>{if(self())sendMsg({type:"browser-release"});port?.postMessage({type:"close-request"})};
-$("addr").onsubmit=e=>{e.preventDefault();if(!self())return;const raw=$("url").value.trim();if(!raw)return;const url=/^[a-z][\w+.-]*:/i.test(raw)&&!/^localhost:\d/i.test(raw)?raw:"https://"+raw;sendMsg(state.activeId?{type:"browser-human-navigate",id:state.activeId,url}:{type:"browser-human-open",url});};
+// The sandbox forbids form submission. Send only a navigation command to the host.
+$("url").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing){e.preventDefault();$("go").click()}};
+$("go").onclick=()=>{if(!self())return;const raw=$("url").value.trim();if(!raw)return;$("url").blur();const url=/^[a-z][\w+.-]*:/i.test(raw)&&!/^localhost:\d/i.test(raw)?raw:"https://"+raw;sendMsg(state.activeId?{type:"browser-human-navigate",id:state.activeId,url}:{type:"browser-human-open",url});};
 document.querySelectorAll("#keys [data-k]").forEach(b=>b.onclick=()=>{if(self())sendMsg({type:"browser-input",id:state.activeId,kind:"key",key:b.dataset.k})});
 $("key").addEventListener("input",e=>{if(!e.target.value)return;if(self())sendMsg({type:"browser-input",id:state.activeId,kind:"text",text:e.target.value});e.target.value=""});
 $("key").addEventListener("keydown",e=>{if(!self()||e.isComposing||e.key==="Unidentified")return;if(e.ctrlKey||e.metaKey){const k=e.key.toLowerCase();if(k==="a"){e.preventDefault();sendMsg({type:"browser-input",id:state.activeId,kind:"selectAll"});}if(k==="c"){e.preventDefault();sendMsg({type:"browser-human-copy",id:state.activeId});}return;}if(/^(Enter|Backspace|Delete|Tab|PageDown|PageUp|Home|End|Arrow\w+)$/.test(e.key)){e.preventDefault();sendMsg({type:"browser-input",id:state.activeId,kind:"key",key:e.key});}});
@@ -88,7 +117,7 @@ $("file").onchange=async()=>{const f=$("file").files?.[0];const t=ticket;$("file
  const rd=new FileReader();rd.onload=()=>{const data=String(rd.result).split(",")[1]??"";sendMsg({type:"browser-human-upload",id:state.activeId,ticket:t,name:f.name,data})};rd.readAsDataURL(f);};
 addEventListener("message",e=>{if(e.data!=="aldera:page:v1"||!e.ports?.[0])return;port=e.ports[0];port.onmessage=onPort;port.postMessage({type:"bridge-ready"});
  function onPort(ev){const m=ev.data||{};if(m.type==="state"){state=m.state||state;render();}
-  else if(m.type==="frame"){$("frame").src="data:image/jpeg;base64,"+m.data;$("stage").classList.add("ready");}
+  else if(m.type==="frame"&&state.activeId&&m.data){$("frame").src="data:image/jpeg;base64,"+m.data;}
   else if(m.type==="fields"){fields=Array.isArray(m.fields)?m.fields:[];}
   else if(m.type==="choose"){ticket=m.ticket||"";$("pickbar").hidden=false;}
   else if(m.type==="paste-text"){if(m.text&&self())sendMsg({type:"browser-input",id:state.activeId,kind:"text",text:m.text});}
