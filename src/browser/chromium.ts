@@ -5,7 +5,8 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, rmSync } from "node:fs";
+import { hostname } from "node:os";
 import path from "node:path";
 import type { Config } from "../config.ts";
 import type { GuardProxy } from "./guard-proxy.ts";
@@ -140,7 +141,34 @@ export class ChromiumManager extends EventEmitter {
 	private async launchOrAdopt() {
 		if (this.stopping) throw new Error("浏览器实例正在关闭");
 		if (await this.adoptExisting()) return;
+		await this.clearStaleProfileOwner();
 		await this.launchFresh();
+	}
+
+	/**
+	 * An Edge/Chromium left alive after a gateway crash can hold the profile lock while its
+	 * DevToolsActivePort file is gone, so adopt fails and every relaunch exits early. On Linux,
+	 * follow the SingletonLock hostname-pid target and kill it only when its command line owns
+	 * this exact profile directory.
+	 */
+	private async clearStaleProfileOwner() {
+		if (process.platform !== "linux") return;
+		const lock = path.join(this.config.profileDir, "SingletonLock");
+		let target = "";
+		try { target = readlinkSync(lock); } catch { return; }
+		const split = target.lastIndexOf("-");
+		if (split <= 0) return;
+		if (target.slice(0, split) !== hostname()) return;
+		const pid = Number(target.slice(split + 1));
+		if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return;
+		let cmdline = "";
+		try { cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " "); } catch { return; }
+		if (!cmdline.includes(`--user-data-dir=${this.config.profileDir}`)) return;
+		try { process.kill(pid, "SIGKILL"); } catch { return; }
+		for (let attempt = 0; attempt < 30; attempt++) {
+			await sleep(100);
+			try { process.kill(pid, 0); } catch { return; }
+		}
 	}
 
 	/** Reconnect to a browser still running from a previous gateway process using our profile. */
