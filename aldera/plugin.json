@@ -2,7 +2,7 @@
   "id": "browser",
   "publisher": "aldebaran",
   "name": "浏览器",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "protocol": {
     "min": 1,
     "max": 1
@@ -51,6 +51,12 @@
       "permissions": [
         "network:request"
       ]
+    },
+    {
+      "id": "read",
+      "description": "Read a page of rendered text with optional keyword and continuation offset.",
+      "effect": "read",
+      "permissions": ["network:request"]
     },
     {
       "id": "screenshot",

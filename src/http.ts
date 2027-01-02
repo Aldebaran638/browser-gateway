@@ -124,7 +124,7 @@ export function createHttpHandler(deps: HttpDeps): (req: http.IncomingMessage, r
 	// ---- health (public) ----
 	route("GET", "/healthz", () => {
 		const info = chromium.getInfo();
-		return { __status: info.running ? 200 : 503, ok: info.running, browser: { running: info.running, version: info.version }, uptimeSeconds: Math.round((Date.now() - deps.startedAt) / 1000) };
+		return { __status: info.running ? 200 : 503, ok: info.running, pluginVersion: "1.2.0", browser: { running: info.running, version: info.version }, uptimeSeconds: Math.round((Date.now() - deps.startedAt) / 1000) };
 	}, true);
 
 	route("POST", "/invoke", async (ctx) => {

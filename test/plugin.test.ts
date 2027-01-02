@@ -26,7 +26,7 @@ async function invoke(tool: string, input: Record<string, unknown>, sessionId = 
 const el = (snapshot: any, role: string, label: string) =>
 	snapshot.elements.find((item: any) => item.role === role && String(item.label).includes(label));
 
-test("Aldera /invoke: 九工具契约、rN 引用映射、会话隔离与接管拒绝", { timeout: 180000 }, async () => {
+test("Aldera /invoke: 十工具契约、rN 引用映射、会话隔离与接管拒绝", { timeout: 180000 }, async () => {
 	assert.equal((await fetch(`${gw.base}/invoke`, { method: "POST", body: "{}" })).status, 401);
 	assert.equal((await invoke("browser.open", { url: `${site.base}/login` }, "session-a", "wrong")).status, 401);
 
@@ -34,6 +34,15 @@ test("Aldera /invoke: 九工具契约、rN 引用映射、会话隔离与接管�
 	assert.equal(opened.status, 200, JSON.stringify(opened.body));
 	const pageId = opened.body.pageId;
 	assert.equal(typeof pageId, "string");
+	const body = await invoke("browser.read", { pageId });
+	assert.equal(body.status, 200);
+	assert.equal(body.body.tabId, pageId);
+	assert.ok(body.body.content.length > 0);
+	const words = await invoke("browser.read", {pageId, keyword:[body.body.content.slice(0,2), "missing-0141"]});
+	assert.ok(words.body.content.length > 0);
+	assert.equal((await invoke("browser.read", {pageId, keyword:[false]})).status, 400);
+	assert.equal((await invoke("browser.read", {pageId, keyword:"missing-0141"})).body.content, "");
+	assert.equal((await invoke("browser.read", {pageId, offset:-1})).status, 400);
 	let snap = await invoke("browser.snapshot", { pageId });
 	assert.equal(snap.status, 200, JSON.stringify(snap.body));
 	assert.match(snap.body.text, /登录/);
@@ -103,6 +112,7 @@ test("Aldera /invoke: 九工具契约、rN 引用映射、会话隔离与接管�
 	assert.equal((await invoke("browser.tabs", { action: "close", pageId })).status, 409);
 	assert.equal((await invoke("browser.screenshot", { pageId })).status, 409);
 	assert.equal((await invoke("browser.snapshot", { pageId })).status, 409);
+	assert.equal((await invoke("browser.read", { pageId })).status, 409);
 	assert.equal((await invoke("browser.open", { url: `${site.base}/second` })).status, 409);
 	await gw.api("POST", `/api/v1/sessions/${mapped.id}/release`, { controllerToken: claim.body.controllerToken });
 	assert.equal((await invoke("browser.snapshot", { pageId })).status, 200);
@@ -123,7 +133,7 @@ test("Aldera 接入包清单与构建产物可核对", async () => {
 	assert.equal(manifest.publisher, "aldebaran");
 	assert.equal(manifest.service.mode, "external");
 	assert.equal(manifest.service.health, "/healthz");
-	assert.deepEqual(manifest.tools.map((t: any) => t.id), ["open", "snapshot", "screenshot", "click", "fill", "press", "scroll", "wait", "tabs"]);
+	assert.deepEqual(manifest.tools.map((t: any) => t.id), ["open", "snapshot", "read", "screenshot", "click", "fill", "press", "scroll", "wait", "tabs"]);
 	assert.equal(manifest.permissions.includes("network:request"), true);
 	assert.deepEqual(manifest.entries, [{ id: "browser", title: "浏览器", slot: "composer", page: "ui/browser.html", bridge: "browser-session", permissions: ["network:request"] }]);
 	const bundle = JSON.parse(readFileSync(path.join(root, "aldera/browser.plugin.json"), "utf8"));

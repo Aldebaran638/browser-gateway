@@ -1307,21 +1307,40 @@ export class SessionManager {
 		}, humanToken);
 	}
 
-	async extract(sessionId: string, opts: { tabId?: string } = {}): Promise<{ tabId: string; url: string; title: string; contentType: string; content: string; truncated: boolean }> {
+	async extract(sessionId: string, opts: { tabId?: string; offset?: number; keywords?: string[] } = {}): Promise<{ tabId: string; url: string; title: string; contentType: string; content: string; truncated: boolean }> {
 		return this.aiOperation(sessionId, "extract", { tabId: opts.tabId }, async (ctx) => {
 			const active = this.requireActive(sessionId, ctx.active);
 			const res = await ctx.ab.run(["read", "--json"], { timeoutMs: this.cmdTimeout });
 			if (!res.ok) throw new AbError(res.code ?? "browser_error", res.message ?? "提取正文失败");
 			await this.refreshLocked(sessionId, ctx.ab);
 			const fresh = this.db.getTab(active.id) ?? active;
-			const content = truncate(redactText(String(res.data?.content ?? "")), this.settings.extractMaxChars);
+			const text = redactText(String(res.data?.content ?? ""));
+			const start = opts.offset ?? 0;
+			const size = opts.offset === undefined ? this.settings.extractMaxChars : Math.min(1800, this.settings.extractMaxChars);
+			const keywords = opts.keywords ?? [];
+			const folded = keywords.length ? text.toLowerCase() : "";
+			const hits = keywords.length ? keywords.map(word => folded.indexOf(word.toLowerCase(), start))
+				.filter(index => index >= 0).sort((a, b) => a - b) : [start];
+			// Keep one context window per distinct match, merging overlaps before returning to the host.
+			const parts: string[] = [];
+			let cursor = start;
+			const width = Math.floor(size / Math.max(hits.length, 1));
+			for (const hit of hits) {
+				const begin = Math.max(cursor, hit - Math.min(256, Math.floor(width / 3)));
+				const end = Math.min(text.length, begin + width);
+				if (end > begin) parts.push(text.slice(begin, end));
+				cursor = end;
+			}
+			const content = parts.join("\n…\n");
+			const more = content.length > 0 && cursor < text.length;
 			return {
 				tabId: active.id,
 				url: sanitizeUrl(String(res.data?.finalUrl ?? fresh.url)),
 				title: fresh.title,
 				contentType: String(res.data?.contentType ?? "text/plain"),
 				content,
-				truncated: Boolean(res.data?.truncated) || String(res.data?.content ?? "").length > this.settings.extractMaxChars,
+				truncated: Boolean(res.data?.truncated) || more,
+				...(opts.offset !== undefined && more ? { nextOffset: cursor } : {}),
 			};
 		});
 	}

@@ -38,6 +38,7 @@ function refToGateway(ref: unknown): string {
 function toSnapshot(result: any) {
 	const elements: Record<string, unknown>[] = [];
 	for (const [key, info] of Object.entries<any>(result.refs ?? {})) {
+		if (elements.length === 120) break;
 		const m = /^e(\d+)$/.exec(key) ?? /^(\d+)$/.exec(key);
 		const ref = m ? `r${m[1]}` : `r${elements.length + 1}`;
 		elements.push({
@@ -51,7 +52,9 @@ function toSnapshot(result: any) {
 			...(info?.checked !== undefined ? { checked: Boolean(info.checked) } : {}),
 		});
 	}
-	return { url: result.url, title: result.title, text: String(result.snapshot ?? ""), elements };
+	const text = String(result.snapshot ?? "");
+	return { url: result.url, title: result.title, text: text.slice(0, 6000), elements,
+		truncated: text.length > 6000 || Object.keys(result.refs ?? {}).length > elements.length };
 }
 
 function toPage(tab: { id?: string; tabId?: string; url: string; title: string }) {
@@ -92,6 +95,15 @@ export function createPluginBridge(manager: SessionManager) {
 			case "browser.snapshot": {
 				only(params, ["pageId"]);
 				return toSnapshot(await manager.snapshot(sid, { tabId: pageId }));
+			}
+			case "browser.read": {
+				only(params, ["pageId", "offset", "keyword"]);
+				const offset = params.offset ?? 0;
+				if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) throw invalidRequest("offset 无效");
+				const words = params.keyword === undefined ? [] : Array.isArray(params.keyword) ? params.keyword : [params.keyword];
+				if (words.length > 10) throw invalidRequest("关键词过多");
+				const keywords = words.map(word => reqString(word, "keyword", 200));
+				return manager.extract(sid, { tabId: pageId, offset, keywords });
 			}
 			case "browser.screenshot": {
 				only(params, ["pageId"]);
